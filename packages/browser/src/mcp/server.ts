@@ -743,4 +743,5 @@ export const startBrowserMcpServer = async <E>(
   const { server } = createBrowserMcpServer(runtime);
   const transport = new StdioServerTransport();
   await server.connect(transport);
+  return server;
 };

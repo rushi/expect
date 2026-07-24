@@ -3,6 +3,7 @@ import * as http from "node:http";
 import { Effect, Predicate } from "effect";
 import { McpSession } from "./mcp-session";
 import { McpRuntime } from "./runtime";
+import { registerProcessCleanup } from "./process-cleanup";
 import { createBrowserMcpServer } from "./server";
 import { CLI_SESSION_FILE, MAX_DAEMON_REQUEST_BODY_BYTES } from "./constants";
 
@@ -89,17 +90,9 @@ const closeSession = Effect.gen(function* () {
   yield* session.close();
 });
 
-const shutdown = () => {
-  void McpRuntime.runPromise(closeSession).finally(() => {
-    removeSessionFile();
-    process.exit(0);
-  });
-};
-
-process.once("SIGINT", shutdown);
-process.once("SIGTERM", shutdown);
-process.once("beforeExit", () => {
-  void McpRuntime.runPromise(closeSession).finally(removeSessionFile);
+registerProcessCleanup({
+  onShutdown: () =>
+    McpRuntime.runPromise(closeSession).finally(removeSessionFile),
 });
 
 httpServer.listen(0, "127.0.0.1", () => {
