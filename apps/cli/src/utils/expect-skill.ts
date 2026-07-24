@@ -6,7 +6,7 @@ import { SKILL_FETCH_TIMEOUT_MS } from "../constants";
 
 export const AGENTS_SKILLS_DIR = ".agents/skills";
 export const SKILL_NAME = "expect";
-const SKILL_REPO = "millionco/expect";
+const SKILL_REPO = "rushi/expect";
 const SKILL_BRANCH = "main";
 export const SKILL_SOURCE_DIR = "packages/expect-skill";
 export const SKILL_TARBALL_URL = `https://codeload.github.com/${SKILL_REPO}/tar.gz/${SKILL_BRANCH}`;

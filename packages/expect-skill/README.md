@@ -3,7 +3,7 @@ name: expect
 description: "Use when editing .tsx/.jsx/.css/.html, React components, pages, routes, forms, styles, or layouts. Also when asked to test, verify, validate, QA, find bugs, check for issues, or debug browser behavior."
 license: MIT
 metadata:
-  author: millionco
+  author: rushiv
   version: "3.1.0"
 ---
 
@@ -42,7 +42,7 @@ The subagent handles the full lifecycle (`open` → interact → audit → `clos
 The expect MCP server must be configured. If the `open` tool is not available, install it:
 
 ```bash
-npx expect-cli@latest mcp
+npx @rushiv/expect-cli@latest mcp
 ```
 
 Or add it to your MCP config (`.mcp.json`, `.cursor/mcp.json`, etc.):
@@ -52,7 +52,7 @@ Or add it to your MCP config (`.mcp.json`, `.cursor/mcp.json`, etc.):
   "mcpServers": {
     "expect": {
       "command": "npx",
-      "args": ["-y", "expect-cli@latest", "mcp"]
+      "args": ["-y", "@rushiv/expect-cli@latest", "mcp"]
     }
   }
 }
