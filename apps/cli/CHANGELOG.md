@@ -1,5 +1,11 @@
 # expect-cli
 
+## 0.1.6
+
+### Patch Changes
+
+- 9538784: Fix orphaned MCP, ACP, browser, and daemon processes during setup and shutdown.
+
 ## 0.1.3
 
 ### Patch Changes
