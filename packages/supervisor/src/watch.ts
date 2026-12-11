@@ -132,6 +132,7 @@ export class Watch extends ServiceMap.Service<Watch>()("@supervisor/Watch", {
         prompt,
         systemPrompt: Option.none(),
         mcpEnv: [],
+        includeBrowserMcp: false,
       });
 
       const responseText: string = yield* agent.stream(streamOptions).pipe(

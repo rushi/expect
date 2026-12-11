@@ -78,6 +78,7 @@ export class Agent extends ServiceMap.Service<
             sessionId: Option.map(options.sessionId, (id) => id as SessionId),
             prompt: options.prompt,
             mcpEnv: options.mcpEnv,
+            includeBrowserMcp: options.includeBrowserMcp,
             systemPrompt: options.systemPrompt,
             modelPreference: options.modelPreference,
           }),

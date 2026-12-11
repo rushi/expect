@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vite-plus/test";
-import { parseAssessmentResponse } from "../src/watch";
+import { Effect, Stream } from "effect";
+import { Agent, type AgentStreamOptions } from "@expect/agent";
+import { AcpAgentMessageChunk } from "@expect/shared/models";
+import { Executor } from "../src/executor";
+import { Git, GitRepoRoot } from "../src/git/git";
+import { parseAssessmentResponse, Watch } from "../src/watch";
 
 describe("Watch", () => {
   describe("parseAssessmentResponse", () => {
@@ -42,5 +47,39 @@ describe("Watch", () => {
     it("returns undefined for empty response", () => {
       expect(parseAssessmentResponse("")).toBeUndefined();
     });
+  });
+
+  it("assesses changes without browser MCP", async () => {
+    let receivedOptions: AgentStreamOptions | undefined;
+    const agent = Agent.of({
+      stream: (options) => {
+        receivedOptions = options;
+        return Stream.make(
+          new AcpAgentMessageChunk({
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "skip" },
+          }),
+        );
+      },
+      createSession: () => Effect.die("Not used by watch assessment"),
+      setConfigOption: () => Effect.die("Not used by watch assessment"),
+      fetchConfigOptions: () => Effect.succeed([]),
+    });
+
+    const decision = await Effect.gen(function* () {
+      const watch = yield* Watch;
+      return yield* watch.assess([], "diff", "instruction");
+    }).pipe(
+      Effect.provide(Watch.layer),
+      Effect.provideService(Agent, agent),
+      Effect.provideService(GitRepoRoot, "/repo"),
+      Effect.provideService(Git, {} as Git["Service"]),
+      Effect.provideService(Executor, {} as Executor["Service"]),
+      Effect.runPromise,
+    );
+
+    expect(decision).toBe("skip");
+    expect(receivedOptions?.includeBrowserMcp).toBe(false);
+    expect(receivedOptions?.mcpEnv).toEqual([]);
   });
 });

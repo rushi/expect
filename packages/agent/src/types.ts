@@ -1,4 +1,4 @@
-import { Schema } from "effect";
+import { Option, Schema } from "effect";
 
 export const McpEnvEntry = Schema.Struct({
   name: Schema.String,
@@ -16,5 +16,9 @@ export class AgentStreamOptions extends Schema.Class<AgentStreamOptions>("AgentS
   prompt: Schema.String,
   systemPrompt: Schema.Option(Schema.String),
   mcpEnv: Schema.optional(Schema.Array(McpEnvEntry)),
+  includeBrowserMcp: Schema.Boolean.pipe(
+    Schema.optionalKey,
+    Schema.withConstructorDefault(() => Option.some(true)),
+  ),
   modelPreference: Schema.optional(ModelPreference),
 }) {}

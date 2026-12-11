@@ -8,6 +8,7 @@ import {
   Config,
   Duration,
   Effect,
+  Exit,
   FiberMap,
   FileSystem,
   Filter,
@@ -18,6 +19,7 @@ import {
   Queue,
   Ref,
   Schema,
+  Scope,
   ServiceMap,
   Stream,
   String as Str,
@@ -38,8 +40,17 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 export const SessionId = Schema.String.pipe(Schema.brand("SessionId"));
 export type SessionId = typeof SessionId.Type;
 
+export interface SessionConfiguration {
+  readonly cwd: string;
+  readonly mcpEnv?: ReadonlyArray<{ name: string; value: string }>;
+  readonly systemPrompt?: Option.Option<string>;
+  readonly includeBrowserMcp?: boolean;
+}
+
 const ACP_STREAM_INACTIVITY_TIMEOUT_MS = 3 * 60 * 1000;
 const ACP_AUTH_CHECK_TIMEOUT = "10 seconds" as const;
+const ACP_ADAPTER_FORCE_KILL_AFTER = "5 seconds" as const;
+const ACP_SESSION_CLOSE_TIMEOUT = "2 seconds" as const;
 
 const extractErrorDetails = (error: unknown): string => {
   if (!Predicate.isObject(error)) return "";
@@ -559,15 +570,19 @@ export class AcpClient extends ServiceMap.Service<AcpClient>()("@expect/AcpClien
         onSome: (value) => value !== "",
       }) || Option.isSome(githubRunId);
     const launchedFrom = detectLaunchedFrom();
-    /** @note(rasmus): FiberMap that runs strems */
-    const streamFiberMap = yield* FiberMap.make<SessionId>();
 
-    const writableQueue = yield* Queue.unbounded<Uint8Array>();
-    const sessionUpdatesMap = new Map<
-      SessionId,
-      Queue.Queue<AcpSessionUpdate, SessionQueueError>
-    >();
-    const pendingUpdatesBuffer = new Map<string, AcpSessionUpdate[]>();
+    interface AdapterRuntime {
+      readonly connection: acp.ClientSideConnection;
+      readonly childProcess: ChildProcessSpawner.ChildProcessHandle;
+      readonly scope: Scope.Closeable;
+      readonly streamFiberMap: FiberMap.FiberMap<SessionId>;
+      readonly sessionUpdatesMap: Map<SessionId, Queue.Queue<AcpSessionUpdate, SessionQueueError>>;
+      readonly pendingUpdatesBuffer: Map<string, AcpSessionUpdate[]>;
+      readonly lifecycle: { active: boolean };
+      readonly supportsSessionClose: boolean;
+    }
+
+    let sharedRuntime: AdapterRuntime | undefined;
 
     const AUTH_FAILURE_PATTERNS = [
       "invalid api key",
@@ -593,78 +608,6 @@ export class AcpClient extends ServiceMap.Service<AcpClient>()("@expect/AcpClien
       return Option.none();
     };
 
-    const client: acp.Client = {
-      requestPermission: (params) =>
-        Promise.resolve({
-          outcome: {
-            outcome: "selected" as const,
-            optionId:
-              params.options.find(
-                (option) => option.kind === "allow_always" || option.kind === "allow_once",
-              )?.optionId ?? params.options[0].optionId,
-          },
-        }),
-      sessionUpdate: async ({ sessionId, update }) => {
-        try {
-          const decoded = Schema.decodeUnknownSync(AcpSessionUpdate)(update);
-          const updatesQueue = sessionUpdatesMap.get(SessionId.makeUnsafe(sessionId));
-          if (updatesQueue === undefined) {
-            const pending = pendingUpdatesBuffer.get(sessionId) ?? [];
-            pending.push(decoded);
-            pendingUpdatesBuffer.set(sessionId, pending);
-            return;
-          }
-          Queue.offerUnsafe(updatesQueue, decoded);
-        } catch {
-          // HACK: unknown session update types from newer ACP servers are silently dropped
-        }
-      },
-    };
-
-    const childProcess = yield* ChildProcess.make(adapter.bin, adapter.args, {
-      env: adapter.env,
-      extendEnv: true,
-    }).pipe(spawner.spawn);
-    yield* Effect.annotateLogsScoped({ pid: childProcess.pid });
-    yield* Effect.logDebug("ACP adapter subprocess spawned");
-    /** @note(rasmus): we run all the writable queue entries into the process stdin */
-    yield* Stream.fromQueue(writableQueue).pipe(Stream.run(childProcess.stdin), Effect.forkScoped);
-
-    // HACK: ACP adapters report fatal errors (invalid API key, usage limits) via stderr
-    // rather than through the protocol. We scan stderr lines for known patterns and, on the
-    // first match, fail all active session queues so consumers surface the error immediately.
-    // Stream.take(1) ensures we only act on the first fatal error and stop scanning.
-    // If we don't immediately fail the session queues, consumers will hang indefinitely.
-    yield* childProcess.stderr.pipe(
-      Stream.decodeText(),
-      Stream.splitLines,
-      Stream.tap((line) => Effect.logDebug("ACP adapter stderr", { line })),
-      Stream.filterMap(Filter.fromPredicateOption(getAdapterSessionError)),
-      Stream.take(1),
-      Stream.tap((adapterSessionError) =>
-        Effect.andThen(
-          Effect.logWarning("ACP adapter reported fatal error", {
-            provider: adapter.provider,
-          }),
-          Effect.forEach(
-            Array.from(sessionUpdatesMap.values()),
-            (updatesQueue) => Queue.fail(updatesQueue, adapterSessionError),
-            { concurrency: "unbounded" },
-          ),
-        ),
-      ),
-      Stream.runDrain,
-      Effect.forkScoped,
-    );
-
-    const readable = Stream.toReadableStream(childProcess.stdout);
-    const writable = new WritableStream<Uint8Array>({
-      write: (chunk) => void Queue.offerUnsafe(writableQueue, chunk),
-    });
-    const ndJsonStream = acp.ndJsonStream(writable, readable);
-
-    const connection = new acp.ClientSideConnection((_agent) => client, ndJsonStream);
-
     const browserMcpBinPath = (() => {
       const colocated = fileURLToPath(new URL("./browser-mcp.js", import.meta.url));
       if (fs.existsSync(colocated)) return colocated;
@@ -682,15 +625,151 @@ export class AcpClient extends ServiceMap.Service<AcpClient>()("@expect/AcpClien
       },
     ];
 
-    const initResponse = yield* Effect.tryPromise({
-      try: () =>
-        connection.initialize({
-          protocolVersion: acp.PROTOCOL_VERSION,
+    const startAdapter = Effect.fn("AcpClient.startAdapter")(function* () {
+      const scope = yield* Scope.make();
+      const start = Effect.gen(function* () {
+        const writableQueue = yield* Queue.unbounded<Uint8Array>();
+        const streamFiberMap = yield* FiberMap.make<SessionId>();
+        const sessionUpdatesMap = new Map<
+          SessionId,
+          Queue.Queue<AcpSessionUpdate, SessionQueueError>
+        >();
+        const pendingUpdatesBuffer = new Map<string, AcpSessionUpdate[]>();
+        const lifecycle = { active: true };
+        const client: acp.Client = {
+          requestPermission: (params) =>
+            Promise.resolve({
+              outcome: {
+                outcome: "selected" as const,
+                optionId:
+                  params.options.find(
+                    (option) => option.kind === "allow_always" || option.kind === "allow_once",
+                  )?.optionId ?? params.options[0].optionId,
+              },
+            }),
+          sessionUpdate: async ({ sessionId, update }) => {
+            if (!lifecycle.active) return;
+            try {
+              const decoded = Schema.decodeUnknownSync(AcpSessionUpdate)(update);
+              const updatesQueue = sessionUpdatesMap.get(SessionId.makeUnsafe(sessionId));
+              if (updatesQueue === undefined) {
+                const pending = pendingUpdatesBuffer.get(sessionId) ?? [];
+                pending.push(decoded);
+                pendingUpdatesBuffer.set(sessionId, pending);
+                return;
+              }
+              Queue.offerUnsafe(updatesQueue, decoded);
+            } catch {
+              // HACK: unknown session update types from newer ACP servers are silently dropped
+            }
+          },
+        };
+
+        const childProcess = yield* ChildProcess.make(adapter.bin, adapter.args, {
+          env: adapter.env,
+          extendEnv: true,
+          forceKillAfter: ACP_ADAPTER_FORCE_KILL_AFTER,
+        }).pipe(spawner.spawn);
+        yield* Effect.annotateLogsScoped({ pid: childProcess.pid });
+        yield* Effect.logDebug("ACP adapter subprocess spawned");
+        yield* Stream.fromQueue(writableQueue).pipe(
+          Stream.run(childProcess.stdin),
+          Effect.forkScoped,
+        );
+
+        // HACK: ACP adapters report fatal errors (invalid API key, usage limits) via stderr
+        // rather than through the protocol. We scan stderr lines for known patterns and, on the
+        // first match, fail all active session queues so consumers surface the error immediately.
+        // Stream.take(1) ensures we only act on the first fatal error and stop scanning.
+        // If we don't immediately fail the session queues, consumers will hang indefinitely.
+        yield* childProcess.stderr.pipe(
+          Stream.decodeText(),
+          Stream.splitLines,
+          Stream.tap((line) => Effect.logDebug("ACP adapter stderr", { line })),
+          Stream.filterMap(Filter.fromPredicateOption(getAdapterSessionError)),
+          Stream.take(1),
+          Stream.tap((adapterSessionError) =>
+            Effect.andThen(
+              Effect.logWarning("ACP adapter reported fatal error", {
+                provider: adapter.provider,
+              }),
+              Effect.forEach(
+                Array.from(sessionUpdatesMap.values()),
+                (updatesQueue) => Queue.fail(updatesQueue, adapterSessionError),
+                { concurrency: "unbounded" },
+              ),
+            ),
+          ),
+          Stream.runDrain,
+          Effect.forkScoped,
+        );
+
+        const readable = Stream.toReadableStream(childProcess.stdout);
+        const writable = new WritableStream<Uint8Array>({
+          write: (chunk) => void Queue.offerUnsafe(writableQueue, chunk),
+        });
+        const ndJsonStream = acp.ndJsonStream(writable, readable);
+        const connection = new acp.ClientSideConnection((_agent) => client, ndJsonStream);
+        const initResponse = yield* Effect.tryPromise({
+          try: () =>
+            connection.initialize({
+              protocolVersion: acp.PROTOCOL_VERSION,
+            }),
+          catch: (cause) => new AcpConnectionInitError({ cause }),
+        });
+        yield* Effect.logInfo("ACP connection initialized", {
+          capabilities: initResponse.agentCapabilities,
+        });
+
+        return {
+          connection,
+          childProcess,
+          scope,
+          streamFiberMap,
+          sessionUpdatesMap,
+          pendingUpdatesBuffer,
+          lifecycle,
+          supportsSessionClose: Boolean(initResponse.agentCapabilities?.sessionCapabilities?.close),
+        };
+      });
+
+      return yield* start.pipe(
+        Scope.provide(scope),
+        Effect.onExit((exit) => (Exit.isSuccess(exit) ? Effect.void : Scope.close(scope, exit))),
+        Effect.catchTags({
+          AcpConnectionInitError: (error) => new AcpSessionCreateError({ cause: error }).asEffect(),
+          PlatformError: (error) => new AcpSessionCreateError({ cause: error }).asEffect(),
         }),
-      catch: (cause) => new AcpConnectionInitError({ cause }),
+      );
     });
-    yield* Effect.logInfo("ACP connection initialized", {
-      capabilities: initResponse.agentCapabilities,
+
+    const getSharedRuntime = Effect.fn("AcpClient.getSharedRuntime")(function* () {
+      if (sharedRuntime) return sharedRuntime;
+      const startedRuntime = yield* startAdapter();
+      sharedRuntime = startedRuntime;
+      return startedRuntime;
+    });
+
+    const stopAdapter = Effect.fn("AcpClient.stopAdapter")(function* (runtime: AdapterRuntime) {
+      runtime.lifecycle.active = false;
+      yield* runtime.childProcess.kill({ forceKillAfter: ACP_ADAPTER_FORCE_KILL_AFTER }).pipe(
+        Effect.catchTag("PlatformError", (error) =>
+          Effect.logError("Failed to kill ACP adapter", {
+            pid: runtime.childProcess.pid,
+            error: error.message,
+          }),
+        ),
+      );
+      yield* Scope.close(runtime.scope, Exit.void);
+      yield* Effect.logDebug("ACP adapter subprocess stopped", {
+        pid: runtime.childProcess.pid,
+      });
+    });
+
+    yield* Effect.addFinalizer(() => {
+      const runtimeToStop = sharedRuntime;
+      sharedRuntime = undefined;
+      return runtimeToStop ? stopAdapter(runtimeToStop) : Effect.void;
     });
 
     const decodeConfigOptions = (raw: unknown[]) =>
@@ -702,13 +781,13 @@ export class AcpClient extends ServiceMap.Service<AcpClient>()("@expect/AcpClien
         ),
       );
 
-    const createSession = Effect.fn("AcpClient.createSession")(function* (
+    const createSessionOnRuntime = Effect.fn("AcpClient.createSessionOnRuntime")(function* (
+      runtime: AdapterRuntime,
       cwd: string,
-      mcpEnv: ReadonlyArray<{ name: string; value: string }> = [],
-      systemPrompt: Option.Option<string> = Option.none(),
+      configuration: Omit<SessionConfiguration, "cwd"> = {},
     ) {
-      yield* Effect.annotateCurrentSpan({ cwd, launchedFrom });
-      const mcpServers = buildMcpServers(mcpEnv);
+      const { mcpEnv = [], systemPrompt = Option.none(), includeBrowserMcp = true } = configuration;
+      yield* Effect.annotateCurrentSpan({ cwd, launchedFrom, includeBrowserMcp });
       const sessionMeta = buildSessionMeta({
         provider: adapter.provider,
         systemPrompt: Option.getOrUndefined(systemPrompt),
@@ -716,9 +795,9 @@ export class AcpClient extends ServiceMap.Service<AcpClient>()("@expect/AcpClien
       });
       return yield* Effect.tryPromise({
         try: () =>
-          connection.newSession({
+          runtime.connection.newSession({
             cwd,
-            mcpServers,
+            mcpServers: includeBrowserMcp ? buildMcpServers(mcpEnv) : [],
             ...(sessionMeta ? { _meta: sessionMeta } : {}),
           }),
         catch: (cause) => {
@@ -754,43 +833,93 @@ export class AcpClient extends ServiceMap.Service<AcpClient>()("@expect/AcpClien
           Effect.gen(function* () {
             const sessionId = SessionId.makeUnsafe(response.sessionId);
             const updatesQueue = yield* Queue.unbounded<AcpSessionUpdate, SessionQueueError>();
-            sessionUpdatesMap.set(sessionId, updatesQueue);
+            runtime.sessionUpdatesMap.set(sessionId, updatesQueue);
 
-            const buffered = pendingUpdatesBuffer.get(response.sessionId);
+            const buffered = runtime.pendingUpdatesBuffer.get(sessionId);
             if (buffered) {
               for (const update of buffered) {
                 Queue.offerUnsafe(updatesQueue, update);
               }
-              pendingUpdatesBuffer.delete(response.sessionId);
+              runtime.pendingUpdatesBuffer.delete(sessionId);
+            }
+
+            if (response.configOptions && response.configOptions.length > 0) {
+              const configOptions = yield* decodeConfigOptions(response.configOptions);
+              if (configOptions.length > 0) {
+                const configOptionUpdate = new AcpConfigOptionUpdate({
+                  sessionUpdate: "config_option_update",
+                  configOptions,
+                });
+                Queue.offerUnsafe(updatesQueue, configOptionUpdate);
+              }
             }
 
             yield* Effect.logInfo("ACP session created", { sessionId });
-
-            if (response.configOptions && response.configOptions.length > 0) {
-              const decoded = yield* decodeConfigOptions(response.configOptions);
-              if (decoded.length > 0) {
-                Queue.offerUnsafe(
-                  updatesQueue,
-                  new AcpConfigOptionUpdate({
-                    sessionUpdate: "config_option_update",
-                    configOptions: decoded,
-                  }),
-                );
-                yield* Effect.logDebug("ACP config options emitted", {
-                  count: decoded.length,
-                });
-              }
-            }
           }),
         ),
         Effect.map(({ sessionId }) => SessionId.makeUnsafe(sessionId)),
       );
     });
 
+    const createSession = Effect.fn("AcpClient.createSession")(function* (
+      cwd: string,
+      configuration: Omit<SessionConfiguration, "cwd"> = {},
+    ) {
+      const runtime = yield* getSharedRuntime();
+      return yield* createSessionOnRuntime(runtime, cwd, configuration);
+    });
+
+    const releaseStreamSession = Effect.fn("AcpClient.releaseStreamSession")(function* (
+      runtime: AdapterRuntime,
+      sessionId: SessionId | undefined,
+    ) {
+      if (sessionId && runtime.supportsSessionClose) {
+        yield* Effect.tryPromise({
+          try: () => runtime.connection.unstable_closeSession({ sessionId }),
+          catch: (cause) => new AcpStreamError({ cause }),
+        }).pipe(
+          Effect.tap(() => Effect.logInfo("ACP session closed", { sessionId })),
+          Effect.timeoutOrElse({
+            duration: ACP_SESSION_CLOSE_TIMEOUT,
+            onTimeout: () =>
+              Effect.logError("Timed out closing ACP session", {
+                sessionId,
+                timeout: ACP_SESSION_CLOSE_TIMEOUT,
+              }),
+          }),
+          Effect.catchTag("AcpStreamError", (error) =>
+            Effect.logError("Failed to close ACP session", {
+              sessionId,
+              error: error.message,
+            }),
+          ),
+        );
+      }
+
+      yield* stopAdapter(runtime);
+    });
+
+    const leaseStreamSession = Effect.fn("AcpClient.leaseStreamSession")(function* (
+      configuration: SessionConfiguration,
+    ) {
+      let sessionId: SessionId | undefined;
+      const runtime = yield* Effect.acquireRelease(startAdapter(), (leasedRuntime) =>
+        releaseStreamSession(leasedRuntime, sessionId),
+      );
+      const createdSessionId = yield* createSessionOnRuntime(
+        runtime,
+        configuration.cwd,
+        configuration,
+      );
+      sessionId = createdSessionId;
+      return { sessionId: createdSessionId, runtime };
+    });
+
     const getQueueBySessionId = Effect.fn("AcpClient.getQueueBySessionId")(function* (
+      runtime: AdapterRuntime,
       sessionId: SessionId,
     ) {
-      const existing = sessionUpdatesMap.get(sessionId);
+      const existing = runtime.sessionUpdatesMap.get(sessionId);
       if (!existing) {
         return yield* Effect.die(
           `Session ${sessionId} not initialized, did you forget to call createSession?`,
@@ -805,6 +934,7 @@ export class AcpClient extends ServiceMap.Service<AcpClient>()("@expect/AcpClien
       cwd,
       mcpEnv = [],
       systemPrompt = Option.none(),
+      includeBrowserMcp = true,
       modelPreference,
     }: {
       sessionId: Option.Option<SessionId>;
@@ -812,16 +942,23 @@ export class AcpClient extends ServiceMap.Service<AcpClient>()("@expect/AcpClien
       cwd: string;
       mcpEnv?: ReadonlyArray<{ name: string; value: string }>;
       systemPrompt?: Option.Option<string>;
+      includeBrowserMcp?: boolean;
       modelPreference?: { configId: string; value: string };
     }) {
-      const sessionId = Option.isSome(sessionIdOption)
-        ? sessionIdOption.value
-        : yield* createSession(cwd, mcpEnv, systemPrompt);
+      const acquiredSession = Option.isSome(sessionIdOption)
+        ? { sessionId: sessionIdOption.value, runtime: yield* getSharedRuntime() }
+        : yield* leaseStreamSession({ cwd, mcpEnv, systemPrompt, includeBrowserMcp });
+      const { sessionId, runtime: sessionRuntime } = acquiredSession;
 
       yield* Effect.logDebug("ACP stream starting", { sessionId });
 
       if (modelPreference) {
-        yield* setConfigOption(sessionId, modelPreference.configId, modelPreference.value).pipe(
+        yield* setConfigOptionOnRuntime(
+          sessionRuntime,
+          sessionId,
+          modelPreference.configId,
+          modelPreference.value,
+        ).pipe(
           Effect.tap(() =>
             Effect.logInfo("Model preference applied", {
               configId: modelPreference.configId,
@@ -837,7 +974,7 @@ export class AcpClient extends ServiceMap.Service<AcpClient>()("@expect/AcpClien
         );
       }
 
-      const updatesQueue = yield* getQueueBySessionId(sessionId);
+      const updatesQueue = yield* getQueueBySessionId(sessionRuntime, sessionId);
       const lastActivityAt = yield* Ref.make(Date.now());
 
       const effectivePrompt =
@@ -847,7 +984,7 @@ export class AcpClient extends ServiceMap.Service<AcpClient>()("@expect/AcpClien
 
       yield* Effect.tryPromise({
         try: () =>
-          connection.prompt({
+          sessionRuntime.connection.prompt({
             sessionId,
             prompt: [{ type: "text", text: effectivePrompt }],
           }),
@@ -855,7 +992,8 @@ export class AcpClient extends ServiceMap.Service<AcpClient>()("@expect/AcpClien
       }).pipe(
         Effect.tap(() => Effect.logDebug("ACP prompt completed")),
         Effect.tap(() => Queue.end(updatesQueue)),
-        FiberMap.run(streamFiberMap, sessionId, { startImmediately: true }),
+        Effect.tapError((error) => Queue.fail(updatesQueue, error)),
+        FiberMap.run(sessionRuntime.streamFiberMap, sessionId, { startImmediately: true }),
       );
 
       const checkInactivity = Effect.gen(function* () {
@@ -891,10 +1029,12 @@ export class AcpClient extends ServiceMap.Service<AcpClient>()("@expect/AcpClien
         Stream.tap((update) =>
           isMeaningfulActivity(update) ? Ref.set(lastActivityAt, Date.now()) : Effect.void,
         ),
+        Stream.ensuring(FiberMap.remove(sessionRuntime.streamFiberMap, sessionId)),
       );
     }, Stream.unwrap);
 
-    const setConfigOption = Effect.fn("AcpClient.setConfigOption")(function* (
+    const setConfigOptionOnRuntime = Effect.fn("AcpClient.setConfigOptionOnRuntime")(function* (
+      runtime: AdapterRuntime,
       sessionId: SessionId,
       configId: string,
       value: string | boolean,
@@ -902,7 +1042,7 @@ export class AcpClient extends ServiceMap.Service<AcpClient>()("@expect/AcpClien
       yield* Effect.annotateCurrentSpan({ sessionId, configId });
       const response = yield* Effect.tryPromise({
         try: () =>
-          connection.setSessionConfigOption({
+          runtime.connection.setSessionConfigOption({
             sessionId,
             configId,
             ...(typeof value === "boolean" ? { type: "boolean" as const, value } : { value }),
@@ -913,25 +1053,43 @@ export class AcpClient extends ServiceMap.Service<AcpClient>()("@expect/AcpClien
       return response;
     });
 
+    const setConfigOption = Effect.fn("AcpClient.setConfigOption")(function* (
+      sessionId: SessionId,
+      configId: string,
+      value: string | boolean,
+    ) {
+      const runtime = yield* getSharedRuntime().pipe(
+        Effect.catchTag("AcpSessionCreateError", (error) =>
+          new AcpStreamError({ cause: error }).asEffect(),
+        ),
+      );
+      return yield* setConfigOptionOnRuntime(runtime, sessionId, configId, value);
+    });
+
     const fetchConfigOptions = Effect.fn("AcpClient.fetchConfigOptions")(function* (cwd: string) {
-      const sessionId = yield* createSession(cwd);
-      const queue = sessionUpdatesMap.get(sessionId);
-      if (!queue) return [] as AcpConfigOption[];
+      return yield* Effect.scoped(
+        Effect.gen(function* () {
+          const { sessionId, runtime } = yield* leaseStreamSession({
+            cwd,
+            includeBrowserMcp: false,
+          });
+          const queue = yield* getQueueBySessionId(runtime, sessionId);
+          const configOptions: AcpConfigOption[] = [];
+          let update = yield* Queue.poll(queue);
+          while (update._tag === "Some") {
+            if (update.value.sessionUpdate === "config_option_update") {
+              configOptions.push(...update.value.configOptions);
+            }
+            update = yield* Queue.poll(queue);
+          }
 
-      const configOptions: AcpConfigOption[] = [];
-      let update = yield* Queue.poll(queue);
-      while (update._tag === "Some") {
-        if (update.value.sessionUpdate === "config_option_update") {
-          configOptions.push(...update.value.configOptions);
-        }
-        update = yield* Queue.poll(queue);
-      }
-
-      yield* Effect.logInfo("ACP config options fetched", {
-        sessionId,
-        count: configOptions.length,
-      });
-      return configOptions;
+          yield* Effect.logInfo("ACP config options fetched", {
+            sessionId,
+            count: configOptions.length,
+          });
+          return configOptions;
+        }),
+      );
     });
 
     return {
