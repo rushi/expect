@@ -3,12 +3,13 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import which from "which";
-import { Effect } from "effect";
+import { Effect, Exit } from "effect";
 import { ChromeNotFoundError, ChromeSpawnError, ChromeLaunchTimeoutError } from "./errors";
 import { parseDevToolsActivePort } from "./utils/parse-devtools-active-port";
 import {
   CDP_LAUNCH_TIMEOUT_MS,
   CDP_POLL_INTERVAL_MS,
+  CHROME_GRACEFUL_EXIT_TIMEOUT_MS,
   HEADLESS_CHROME_WINDOW_HEIGHT_PX,
   HEADLESS_CHROME_WINDOW_WIDTH_PX,
 } from "./constants";
@@ -162,19 +163,54 @@ const isContainerEnvironment = (): boolean => {
   }
 };
 
-const cleanupFailedLaunch = Effect.fn("Chrome.cleanupFailedLaunch")(function* (
+const hasChromeExited = (child: ChildProcess) =>
+  child.pid === undefined || child.exitCode !== null || child.signalCode !== null;
+
+const waitForChromeExit = (child: ChildProcess) =>
+  Effect.suspend(() => {
+    if (hasChromeExited(child)) {
+      return Effect.void;
+    }
+    return Effect.callback<void>((resume) => {
+      const onExit = () => {
+        child.removeListener("exit", onExit);
+        resume(Effect.void);
+      };
+      child.once("exit", onExit);
+      return Effect.sync(() => child.removeListener("exit", onExit));
+    });
+  });
+
+const terminateChromeProcess = Effect.fn("Chrome.terminateChromeProcess")(function* (
   child: ChildProcess,
   tempDir: string | undefined,
 ) {
-  yield* Effect.sync(() => child.kill()).pipe(
-    Effect.catchCause((cause) =>
-      Effect.logDebug("Failed to kill Chrome process during cleanup", { cause }),
-    ),
-  );
+  if (!hasChromeExited(child)) {
+    yield* Effect.sync(() => child.kill("SIGTERM")).pipe(
+      Effect.catchCause((cause) => Effect.logWarning("Failed to terminate Chrome", { cause })),
+    );
+
+    const exited = yield* waitForChromeExit(child).pipe(
+      Effect.as(true),
+      Effect.timeoutOrElse({
+        duration: `${CHROME_GRACEFUL_EXIT_TIMEOUT_MS} millis`,
+        onTimeout: () => Effect.succeed(false),
+      }),
+    );
+
+    if (!exited) {
+      yield* Effect.logWarning("Chrome did not exit after SIGTERM; sending SIGKILL");
+      yield* Effect.sync(() => child.kill("SIGKILL")).pipe(
+        Effect.catchCause((cause) => Effect.logWarning("Failed to kill Chrome", { cause })),
+      );
+      yield* waitForChromeExit(child);
+    }
+  }
+
   if (tempDir) {
     yield* Effect.sync(() => fs.rmSync(tempDir, { recursive: true, force: true })).pipe(
       Effect.catchCause((cause) =>
-        Effect.logDebug("Failed to remove temp dir during cleanup", { cause }),
+        Effect.logWarning("Failed to remove temp user data dir", { cause }),
       ),
     );
   }
@@ -222,97 +258,78 @@ export const launchSystemChrome = Effect.fn("Chrome.launchSystemChrome")(functio
       new ChromeSpawnError({ cause: cause instanceof Error ? cause.message : String(cause) }),
   });
 
-  const wsUrl = yield* Effect.callback<string, ChromeLaunchTimeoutError>((resume) => {
-    const deadline = Date.now() + CDP_LAUNCH_TIMEOUT_MS;
-    let pendingTimer: ReturnType<typeof setTimeout> | undefined;
-    let settled = false;
+  const launch = Effect.gen(function* () {
+    const failLaunchTimeout = (cause: string) =>
+      Effect.fail(new ChromeLaunchTimeoutError({ timeoutMs: CDP_LAUNCH_TIMEOUT_MS, cause }));
+    const wsUrl = yield* Effect.callback<string, ChromeLaunchTimeoutError>((resume) => {
+      const deadline = Date.now() + CDP_LAUNCH_TIMEOUT_MS;
+      let pendingTimer: ReturnType<typeof setTimeout> | undefined;
+      let settled = false;
 
-    const settle = (effect: Effect.Effect<string, ChromeLaunchTimeoutError>) => {
-      if (settled) return;
-      settled = true;
-      if (pendingTimer !== undefined) clearTimeout(pendingTimer);
-      child.removeListener("error", onSpawnError);
-      resume(effect);
-    };
+      const settle = (effect: Effect.Effect<string, ChromeLaunchTimeoutError>) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(pendingTimer);
+        child.removeListener("error", onSpawnError);
+        resume(effect);
+      };
 
-    const onSpawnError = (error: Error) => {
-      settle(
-        Effect.fail(
-          new ChromeLaunchTimeoutError({
-            timeoutMs: CDP_LAUNCH_TIMEOUT_MS,
-            cause: `Chrome process error: ${error.message}`,
-          }),
-        ),
-      );
-    };
+      const onSpawnError = (error: Error) => {
+        settle(failLaunchTimeout(`Chrome process error: ${error.message}`));
+      };
 
-    child.on("error", onSpawnError);
+      child.on("error", onSpawnError);
 
-    const poll = () => {
-      if (Date.now() > deadline) {
-        settle(
-          Effect.fail(
-            new ChromeLaunchTimeoutError({
-              timeoutMs: CDP_LAUNCH_TIMEOUT_MS,
-              cause: "Timed out waiting for DevToolsActivePort",
-            }),
-          ),
-        );
-        return;
-      }
+      const poll = () => {
+        if (Date.now() > deadline) {
+          settle(failLaunchTimeout("Timed out waiting for DevToolsActivePort"));
+          return;
+        }
 
-      const result = readDevToolsActivePort(userDataDir);
-      if (result) {
-        settle(Effect.succeed(`ws://127.0.0.1:${result.port}${result.wsPath}`));
-        return;
-      }
+        const result = readDevToolsActivePort(userDataDir);
+        if (result) {
+          settle(Effect.succeed(`ws://127.0.0.1:${result.port}${result.wsPath}`));
+          return;
+        }
 
-      if (child.exitCode !== null) {
-        settle(
-          Effect.fail(
-            new ChromeLaunchTimeoutError({
-              timeoutMs: CDP_LAUNCH_TIMEOUT_MS,
-              cause: `Chrome exited with code ${child.exitCode} before providing CDP URL`,
-            }),
-          ),
-        );
-        return;
-      }
+        if (child.exitCode !== null) {
+          settle(
+            failLaunchTimeout(`Chrome exited with code ${child.exitCode} before providing CDP URL`),
+          );
+          return;
+        }
 
-      pendingTimer = setTimeout(poll, CDP_POLL_INTERVAL_MS);
-    };
+        pendingTimer = setTimeout(poll, CDP_POLL_INTERVAL_MS);
+      };
 
-    poll();
+      poll();
 
-    return Effect.sync(() => {
-      settled = true;
-      if (pendingTimer !== undefined) clearTimeout(pendingTimer);
-      child.removeListener("error", onSpawnError);
+      return Effect.sync(() => {
+        settled = true;
+        clearTimeout(pendingTimer);
+        child.removeListener("error", onSpawnError);
+      });
     });
-  }).pipe(Effect.tapError(() => cleanupFailedLaunch(child, tempDir)));
 
-  yield* Effect.logInfo("System Chrome launched, CDP available", { wsUrl });
+    yield* Effect.logInfo("System Chrome launched, CDP available", { wsUrl });
 
-  return {
-    process: child,
-    wsUrl,
-    userDataDir,
-    tempUserDataDir: tempDir,
-  } satisfies ChromeProcess;
+    return {
+      process: child,
+      wsUrl,
+      userDataDir,
+      tempUserDataDir: tempDir,
+    } satisfies ChromeProcess;
+  });
+
+  return yield* launch.pipe(
+    Effect.onExit((exit) =>
+      Exit.isSuccess(exit) ? Effect.void : terminateChromeProcess(child, tempDir),
+    ),
+  );
 });
 
 export const killChromeProcess = Effect.fn("Chrome.killChromeProcess")(function* (
   chrome: ChromeProcess,
 ) {
-  yield* Effect.sync(() => chrome.process.kill()).pipe(
-    Effect.catchCause((cause) => Effect.logDebug("Failed to kill Chrome process", { cause })),
-  );
-  const tempDir = chrome.tempUserDataDir;
-  if (tempDir) {
-    yield* Effect.sync(() => fs.rmSync(tempDir, { recursive: true, force: true })).pipe(
-      Effect.catchCause((cause) =>
-        Effect.logDebug("Failed to remove temp user data dir", { cause }),
-      ),
-    );
-  }
+  yield* terminateChromeProcess(chrome.process, chrome.tempUserDataDir);
 });

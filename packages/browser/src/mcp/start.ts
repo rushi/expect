@@ -11,11 +11,17 @@ const closeSession = Effect.gen(function* () {
 
 const { shutdown } = registerProcessCleanup({
   onShutdown: () => McpRuntime.runPromise(closeSession),
+  input: process.stdin,
 });
 
-void startBrowserMcpServer(McpRuntime).then((server) => {
-  // HACK: parent (ACP adapter) dying abnormally (crash, SIGKILL, OOM) sends no signal —
-  // the transport's onclose (stdin EOF or client protocol close) is the only reliable
-  // orphan-detection signal for a stdio MCP server.
-  server.server.onclose = shutdown;
-});
+void startBrowserMcpServer(McpRuntime)
+  .then((server) => {
+    // HACK: parent (ACP adapter) dying abnormally (crash, SIGKILL, OOM) sends no signal,
+    // stdin EOF and client protocol close are the only reliable orphan-detection signals.
+    server.server.onclose = shutdown;
+  })
+  .catch((cause: unknown) => {
+    const message = `Failed to start browser MCP server: ${cause instanceof Error ? cause.message : String(cause)}\n`;
+    process.stderr.write(message);
+    shutdown(1);
+  });
