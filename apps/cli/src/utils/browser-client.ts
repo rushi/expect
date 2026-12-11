@@ -1,14 +1,24 @@
 import * as childProcess from "node:child_process";
+import * as crypto from "node:crypto";
+import { once } from "node:events";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { CLI_SESSION_FILE, TMP_ARTIFACT_OUTPUT_DIRECTORY } from "@expect/browser/mcp";
 
 const DAEMON_POLL_INTERVAL_MS = 100;
 const DAEMON_STARTUP_TIMEOUT_MS = 15_000;
+const DAEMON_STARTUP_LOCK_FILE = `${CLI_SESSION_FILE}.startup.lock`;
+const DAEMON_STARTUP_LOCK_FILE_MODE = 0o600;
+const DAEMON_LOCK_STALE_MS = DAEMON_STARTUP_TIMEOUT_MS;
 
 interface SessionInfo {
   readonly pid: number;
   readonly port: number;
+}
+
+interface DaemonStartupLock {
+  readonly pid: number;
+  readonly token: string;
 }
 
 interface ToolResultContent {
@@ -30,6 +40,17 @@ const isSessionInfo = (value: unknown): value is SessionInfo =>
   typeof value.pid === "number" &&
   typeof value.port === "number";
 
+const isDaemonStartupLock = (value: unknown): value is DaemonStartupLock =>
+  typeof value === "object" &&
+  value !== null &&
+  "pid" in value &&
+  "token" in value &&
+  typeof value.pid === "number" &&
+  typeof value.token === "string";
+
+const hasErrorCode = (error: unknown, code: string): boolean =>
+  typeof error === "object" && error !== null && "code" in error && error.code === code;
+
 const readSession = (): SessionInfo | undefined => {
   try {
     const parsed: unknown = JSON.parse(fs.readFileSync(CLI_SESSION_FILE, "utf-8"));
@@ -48,41 +69,223 @@ const isProcessAlive = (pid: number): boolean => {
   }
 };
 
-export const isDaemonRunning = (): boolean => {
+const getLiveSession = (): SessionInfo | undefined => {
   const session = readSession();
-  return Boolean(session && isProcessAlive(session.pid));
+  return session && isProcessAlive(session.pid) ? session : undefined;
 };
 
-const waitForSessionFile = (): Promise<SessionInfo> =>
+export const isDaemonRunning = (): boolean => Boolean(getLiveSession());
+
+const readStartupLockSnapshot = (): string | undefined => {
+  try {
+    return fs.readFileSync(DAEMON_STARTUP_LOCK_FILE, "utf-8");
+  } catch (error) {
+    if (hasErrorCode(error, "ENOENT")) {
+      return undefined;
+    }
+    throw error;
+  }
+};
+
+const takeOverStartupLock = (snapshot: string, ownerToken: string): void => {
+  const takeoverFile = `${DAEMON_STARTUP_LOCK_FILE}.${ownerToken}.${crypto.randomUUID()}.takeover`;
+  try {
+    fs.renameSync(DAEMON_STARTUP_LOCK_FILE, takeoverFile);
+  } catch (error) {
+    if (hasErrorCode(error, "ENOENT")) {
+      return;
+    }
+    throw error;
+  }
+
+  const movedSnapshot = fs.readFileSync(takeoverFile, "utf-8");
+  if (movedSnapshot !== snapshot) {
+    try {
+      fs.linkSync(takeoverFile, DAEMON_STARTUP_LOCK_FILE);
+    } catch (error) {
+      if (hasErrorCode(error, "EEXIST")) {
+        return;
+      }
+      throw error;
+    }
+    fs.unlinkSync(takeoverFile);
+    return;
+  }
+  fs.unlinkSync(takeoverFile);
+};
+
+const isStartupLockStale = (snapshot: string): boolean => {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(snapshot);
+  } catch {}
+  if (isDaemonStartupLock(parsed) && !isProcessAlive(parsed.pid)) {
+    return true;
+  }
+  try {
+    const stats = fs.statSync(DAEMON_STARTUP_LOCK_FILE);
+    return Date.now() - stats.mtimeMs >= DAEMON_LOCK_STALE_MS;
+  } catch (error) {
+    if (hasErrorCode(error, "ENOENT")) {
+      return false;
+    }
+    throw error;
+  }
+};
+
+const acquireStartupLock = async (): Promise<DaemonStartupLock> => {
+  const deadline = Date.now() + DAEMON_STARTUP_TIMEOUT_MS + DAEMON_POLL_INTERVAL_MS;
+  const owner = { pid: process.pid, token: crypto.randomUUID() };
+
+  while (true) {
+    try {
+      fs.writeFileSync(DAEMON_STARTUP_LOCK_FILE, JSON.stringify(owner), {
+        encoding: "utf-8",
+        flag: "wx",
+        mode: DAEMON_STARTUP_LOCK_FILE_MODE,
+      });
+      return owner;
+    } catch (error) {
+      if (!hasErrorCode(error, "EEXIST")) throw error;
+    }
+
+    const snapshot = readStartupLockSnapshot();
+    if (snapshot === undefined) continue;
+    if (isStartupLockStale(snapshot)) {
+      takeOverStartupLock(snapshot, owner.token);
+      continue;
+    }
+    if (Date.now() >= deadline) {
+      throw new Error("Timed out waiting for daemon startup lock");
+    }
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, DAEMON_POLL_INTERVAL_MS);
+    });
+  }
+};
+
+const releaseStartupLock = (owner: DaemonStartupLock): void => {
+  const snapshot = readStartupLockSnapshot();
+  if (snapshot === JSON.stringify(owner)) {
+    takeOverStartupLock(snapshot, owner.token);
+  }
+};
+
+const waitForChildSession = (child: childProcess.ChildProcess): Promise<SessionInfo> =>
   new Promise((resolve, reject) => {
     const deadline = Date.now() + DAEMON_STARTUP_TIMEOUT_MS;
+    let timer: NodeJS.Timeout | undefined;
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      child.removeListener("error", onError);
+      child.removeListener("exit", onExit);
+    };
+    const onError = (error: Error) => {
+      cleanup();
+      reject(error);
+    };
+    const onExit = () => {
+      cleanup();
+      reject(new Error("Daemon exited before writing its session"));
+    };
     const poll = () => {
-      const session = readSession();
-      if (session && isProcessAlive(session.pid)) {
+      const session = getLiveSession();
+      if (session) {
+        cleanup();
         resolve(session);
         return;
       }
-      if (Date.now() > deadline) {
+      if (Date.now() >= deadline) {
+        cleanup();
         reject(new Error("Daemon failed to start within timeout"));
         return;
       }
-      setTimeout(poll, DAEMON_POLL_INTERVAL_MS);
+      timer = setTimeout(poll, DAEMON_POLL_INTERVAL_MS);
     };
+
+    child.once("error", onError);
+    child.once("exit", onExit);
     poll();
   });
 
-export const ensureDaemon = async (): Promise<SessionInfo> => {
-  const existing = readSession();
-  if (existing && isProcessAlive(existing.pid)) return existing;
+const terminateAndReap = async (child: childProcess.ChildProcess): Promise<void> => {
+  if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) {
+    return;
+  }
+  const exited = once(child, "exit");
+  child.kill("SIGKILL");
+  await exited;
+};
 
+const removeSessionFileOwnedBy = (pid: number | undefined): void => {
+  if (pid === undefined) {
+    return;
+  }
+  const session = readSession();
+  if (session?.pid !== pid) {
+    return;
+  }
+  try {
+    fs.unlinkSync(CLI_SESSION_FILE);
+  } catch (error) {
+    if (!hasErrorCode(error, "ENOENT")) throw error;
+  }
+};
+
+const spawnDaemon = async (): Promise<SessionInfo> => {
   const daemonBin = path.join(path.dirname(new URL(import.meta.url).pathname), "browser-daemon.js");
   const child = childProcess.spawn(process.execPath, [daemonBin], {
     stdio: "ignore",
     detached: true,
   });
-  child.unref();
 
-  return waitForSessionFile();
+  let session: SessionInfo | undefined;
+  try {
+    session = await waitForChildSession(child);
+    if (session.pid === child.pid) {
+      child.unref();
+    }
+    return session;
+  } finally {
+    if (session?.pid !== child.pid) {
+      try {
+        await terminateAndReap(child);
+      } finally {
+        removeSessionFileOwnedBy(child.pid);
+      }
+    }
+  }
+};
+
+const startDaemon = async (): Promise<SessionInfo> => {
+  const existing = getLiveSession();
+  if (existing) {
+    return existing;
+  }
+
+  const startupLock = await acquireStartupLock();
+  try {
+    const selected = getLiveSession();
+    if (selected) {
+      return selected;
+    }
+    return await spawnDaemon();
+  } finally {
+    releaseStartupLock(startupLock);
+  }
+};
+
+let activeDaemonStartup: Promise<SessionInfo> | undefined;
+
+export const ensureDaemon = (): Promise<SessionInfo> => {
+  if (activeDaemonStartup) {
+    return activeDaemonStartup;
+  }
+  activeDaemonStartup = startDaemon().finally(() => {
+    activeDaemonStartup = undefined;
+  });
+  return activeDaemonStartup;
 };
 
 export const stripUndefined = (args: Record<string, unknown>): Record<string, unknown> => {
@@ -112,7 +315,9 @@ export const callTool = async (
 
 export const killDaemon = (): boolean => {
   const session = readSession();
-  if (!session) return false;
+  if (!session) {
+    return false;
+  }
   try {
     process.kill(session.pid, "SIGTERM");
     return true;

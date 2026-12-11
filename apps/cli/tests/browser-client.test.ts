@@ -1,32 +1,339 @@
+import { EventEmitter } from "node:events";
+import type * as nodeChildProcess from "node:child_process";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
-import { printToolResult, stripUndefined, type ToolResult } from "../src/utils/browser-client";
-import { TMP_ARTIFACT_OUTPUT_DIRECTORY } from "@expect/browser/mcp";
+import {
+  ensureDaemon,
+  printToolResult,
+  stripUndefined,
+  type ToolResult,
+} from "../src/utils/browser-client";
+import { CLI_SESSION_FILE, TMP_ARTIFACT_OUTPUT_DIRECTORY } from "@expect/browser/mcp";
 
+const DAEMON_STARTUP_LOCK_FILE = `${CLI_SESSION_FILE}.startup.lock`;
+const DAEMON_STARTUP_TIMEOUT_MS = 15_000;
+const mockFiles = new Map<string, string>();
+const mockFileMtimes = new Map<string, number>();
+const aliveProcesses = new Set<number>();
 const mockMkdirSync = vi.fn();
-const mockWriteFileSync = vi.fn();
+const mockSpawn = vi.fn();
+const mockReadFileSync = vi.fn((filePath: unknown) => {
+  const contents = mockFiles.get(String(filePath));
+  if (contents === undefined) {
+    throw Object.assign(new Error("File not found"), { code: "ENOENT" });
+  }
+  return contents;
+});
+const mockWriteFileSync = vi.fn((filePath: unknown, contents: unknown, options?: unknown) => {
+  const key = String(filePath);
+  const exclusive =
+    typeof options === "object" && options !== null && "flag" in options && options.flag === "wx";
+  if (exclusive && mockFiles.has(key)) {
+    throw Object.assign(new Error("File exists"), { code: "EEXIST" });
+  }
+  mockFiles.set(key, String(contents));
+  mockFileMtimes.set(key, Date.now());
+});
+const mockUnlinkSync = vi.fn((filePath: unknown) => {
+  const key = String(filePath);
+  if (!mockFiles.delete(key)) {
+    throw Object.assign(new Error("File not found"), { code: "ENOENT" });
+  }
+  mockFileMtimes.delete(key);
+});
+const mockStatSync = vi.fn((filePath: unknown) => {
+  const mtimeMs = mockFileMtimes.get(String(filePath));
+  if (mtimeMs === undefined) {
+    throw Object.assign(new Error("File not found"), { code: "ENOENT" });
+  }
+  return { mtimeMs };
+});
+const mockRenameSync = vi.fn((oldPath: unknown, newPath: unknown) => {
+  const oldKey = String(oldPath);
+  const contents = mockFiles.get(oldKey);
+  if (contents === undefined) {
+    throw Object.assign(new Error("File not found"), { code: "ENOENT" });
+  }
+  const newKey = String(newPath);
+  mockFiles.set(newKey, contents);
+  mockFileMtimes.set(newKey, mockFileMtimes.get(oldKey) ?? Date.now());
+  mockFiles.delete(oldKey);
+  mockFileMtimes.delete(oldKey);
+});
+const mockLinkSync = vi.fn((existingPath: unknown, newPath: unknown) => {
+  const existingKey = String(existingPath);
+  const newKey = String(newPath);
+  const contents = mockFiles.get(existingKey);
+  if (contents === undefined) {
+    throw Object.assign(new Error("File not found"), { code: "ENOENT" });
+  }
+  if (mockFiles.has(newKey)) {
+    throw Object.assign(new Error("File exists"), { code: "EEXIST" });
+  }
+  mockFiles.set(newKey, contents);
+  mockFileMtimes.set(newKey, mockFileMtimes.get(existingKey) ?? Date.now());
+});
 
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>();
+  const mocked = {
+    mkdirSync: (...args: unknown[]) => mockMkdirSync(...args),
+    writeFileSync: (...args: unknown[]) => mockWriteFileSync(args[0], args[1], args[2]),
+    readFileSync: (...args: unknown[]) => mockReadFileSync(args[0]),
+    unlinkSync: (...args: unknown[]) => mockUnlinkSync(args[0]),
+    statSync: (...args: unknown[]) => mockStatSync(args[0]),
+    renameSync: (...args: unknown[]) => mockRenameSync(args[0], args[1]),
+    linkSync: (...args: unknown[]) => mockLinkSync(args[0], args[1]),
+    existsSync: actual.existsSync,
+  };
   return {
     ...actual,
+    ...mocked,
     default: {
       ...actual,
-      mkdirSync: (...args: unknown[]) => mockMkdirSync(...args),
-      writeFileSync: (...args: unknown[]) => mockWriteFileSync(...args),
-      readFileSync: actual.readFileSync,
-      existsSync: actual.existsSync,
-      unlinkSync: actual.unlinkSync,
+      ...mocked,
     },
-    mkdirSync: (...args: unknown[]) => mockMkdirSync(...args),
-    writeFileSync: (...args: unknown[]) => mockWriteFileSync(...args),
   };
 });
 
 vi.mock("node:child_process", () => ({
-  spawn: vi.fn(() => ({ unref: vi.fn() })),
+  spawn: (...args: unknown[]) => mockSpawn(...args),
 }));
 
+class FakeChildProcess extends EventEmitter {
+  readonly pid: number;
+  exitCode: number | null = null;
+  signalCode: NodeJS.Signals | null = null;
+  readonly unref = vi.fn();
+  readonly kill = vi.fn((signal: NodeJS.Signals) => {
+    this.signalCode = signal;
+    aliveProcesses.delete(this.pid);
+    queueMicrotask(() => this.emit("exit", null, signal));
+    return true;
+  });
+
+  constructor(pid: number) {
+    super();
+    this.pid = pid;
+    aliveProcesses.add(pid);
+  }
+
+  asChildProcess(): nodeChildProcess.ChildProcess {
+    return this as unknown as nodeChildProcess.ChildProcess;
+  }
+}
+
+const writeSession = (pid: number, port: number) => {
+  mockFiles.set(CLI_SESSION_FILE, JSON.stringify({ pid, port }));
+};
+
+beforeEach(() => {
+  mockFiles.clear();
+  mockFileMtimes.clear();
+  aliveProcesses.clear();
+  vi.clearAllMocks();
+  mockSpawn.mockReset();
+  vi.spyOn(process, "kill").mockImplementation((pid: number, signal?: string | number) => {
+    if (signal === 0 && !aliveProcesses.has(pid)) {
+      throw Object.assign(new Error("Process not found"), { code: "ESRCH" });
+    }
+    return true;
+  });
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
 describe("browser-client", () => {
+  describe("ensureDaemon", () => {
+    it("shares one detached daemon across concurrent callers", async () => {
+      const child = new FakeChildProcess(4_101);
+      mockSpawn.mockImplementation(() => {
+        writeSession(child.pid, 3_101);
+        return child.asChildProcess();
+      });
+
+      const [first, second] = await Promise.all([ensureDaemon(), ensureDaemon()]);
+
+      expect(first).toEqual({ pid: child.pid, port: 3_101 });
+      expect(second).toEqual(first);
+      expect(mockSpawn).toHaveBeenCalledOnce();
+      expect(mockSpawn.mock.calls[0][0]).toBe(process.execPath);
+      expect(String(mockSpawn.mock.calls[0][1][0]).endsWith("browser-daemon.js")).toBe(true);
+      expect(mockSpawn.mock.calls[0][2]).toEqual({ stdio: "ignore", detached: true });
+      expect(child.unref).toHaveBeenCalledOnce();
+      expect(child.kill).not.toHaveBeenCalled();
+      expect(mockFiles.has(DAEMON_STARTUP_LOCK_FILE)).toBe(false);
+    });
+
+    it("recovers a stale lock owned by a dead process", async () => {
+      mockFiles.set(DAEMON_STARTUP_LOCK_FILE, JSON.stringify({ pid: 9_999, token: "abandoned" }));
+      mockFileMtimes.set(DAEMON_STARTUP_LOCK_FILE, Date.now());
+      const child = new FakeChildProcess(4_102);
+      mockSpawn.mockImplementation(() => {
+        writeSession(child.pid, 3_102);
+        return child.asChildProcess();
+      });
+
+      await expect(ensureDaemon()).resolves.toEqual({ pid: child.pid, port: 3_102 });
+
+      expect(mockSpawn).toHaveBeenCalledOnce();
+      expect(mockFiles.has(DAEMON_STARTUP_LOCK_FILE)).toBe(false);
+    });
+
+    it("restores a fresh lock created during concurrent stale recovery", async () => {
+      mockFiles.set(DAEMON_STARTUP_LOCK_FILE, JSON.stringify({ pid: 9_999, token: "abandoned" }));
+      mockFileMtimes.set(DAEMON_STARTUP_LOCK_FILE, Date.now());
+      const competingPid = 4_106;
+      const competingLock = JSON.stringify({ pid: competingPid, token: "competitor" });
+      aliveProcesses.add(competingPid);
+      mockRenameSync.mockImplementationOnce((oldPath: unknown, newPath: unknown) => {
+        mockFiles.set(DAEMON_STARTUP_LOCK_FILE, competingLock);
+        mockFileMtimes.set(DAEMON_STARTUP_LOCK_FILE, Date.now());
+        const contents = mockFiles.get(String(oldPath));
+        if (contents === undefined) {
+          throw Object.assign(new Error("File not found"), { code: "ENOENT" });
+        }
+        mockFiles.set(String(newPath), contents);
+        mockFiles.delete(String(oldPath));
+      });
+      const writeFileSync = mockWriteFileSync.getMockImplementation();
+      mockWriteFileSync.mockImplementation((filePath, contents, options) => {
+        if (mockFiles.get(DAEMON_STARTUP_LOCK_FILE) === competingLock) {
+          mockFiles.delete(DAEMON_STARTUP_LOCK_FILE);
+          writeSession(competingPid, 3_106);
+        }
+        writeFileSync?.(filePath, contents, options);
+      });
+
+      await expect(ensureDaemon()).resolves.toEqual({ pid: competingPid, port: 3_106 });
+
+      expect(mockLinkSync).toHaveBeenCalledOnce();
+      expect(mockSpawn).not.toHaveBeenCalled();
+      expect(mockFiles.has(CLI_SESSION_FILE)).toBe(true);
+      expect(mockFiles.has(DAEMON_STARTUP_LOCK_FILE)).toBe(false);
+    });
+
+    it("preserves a moved newer lock when another contender acquires the current path", async () => {
+      mockFiles.set(DAEMON_STARTUP_LOCK_FILE, JSON.stringify({ pid: 9_999, token: "abandoned" }));
+      mockFileMtimes.set(DAEMON_STARTUP_LOCK_FILE, Date.now());
+      const movedOwnerPid = 4_108;
+      const currentOwnerPid = 4_208;
+      const movedOwnerLock = JSON.stringify({ pid: movedOwnerPid, token: "moved-owner" });
+      const currentOwnerLock = JSON.stringify({ pid: currentOwnerPid, token: "current-owner" });
+      aliveProcesses.add(movedOwnerPid);
+      aliveProcesses.add(currentOwnerPid);
+      mockRenameSync.mockImplementationOnce((oldPath: unknown, newPath: unknown) => {
+        mockFiles.set(DAEMON_STARTUP_LOCK_FILE, movedOwnerLock);
+        mockFileMtimes.set(DAEMON_STARTUP_LOCK_FILE, Date.now());
+        const contents = mockFiles.get(String(oldPath));
+        if (contents === undefined) {
+          throw Object.assign(new Error("File not found"), { code: "ENOENT" });
+        }
+        mockFiles.set(String(newPath), contents);
+        mockFiles.delete(String(oldPath));
+      });
+      mockLinkSync.mockImplementationOnce(() => {
+        mockFiles.set(DAEMON_STARTUP_LOCK_FILE, currentOwnerLock);
+        mockFileMtimes.set(DAEMON_STARTUP_LOCK_FILE, Date.now());
+        throw Object.assign(new Error("File exists"), { code: "EEXIST" });
+      });
+      const writeFileSync = mockWriteFileSync.getMockImplementation();
+      mockWriteFileSync.mockImplementation((filePath, contents, options) => {
+        if (mockFiles.get(DAEMON_STARTUP_LOCK_FILE) === currentOwnerLock) {
+          mockFiles.delete(DAEMON_STARTUP_LOCK_FILE);
+          writeSession(currentOwnerPid, 3_108);
+        }
+        writeFileSync?.(filePath, contents, options);
+      });
+
+      await expect(ensureDaemon()).resolves.toEqual({ pid: currentOwnerPid, port: 3_108 });
+
+      const movedTakeoverFile = String(mockLinkSync.mock.calls[0][0]);
+      expect(mockFiles.get(movedTakeoverFile)).toBe(movedOwnerLock);
+      expect(mockUnlinkSync).not.toHaveBeenCalledWith(movedTakeoverFile);
+      expect(mockSpawn).not.toHaveBeenCalled();
+      expect(mockFiles.has(CLI_SESSION_FILE)).toBe(true);
+      expect(mockFiles.has(DAEMON_STARTUP_LOCK_FILE)).toBe(false);
+    });
+
+    it("reaps a redundant child when a different live daemon is selected", async () => {
+      const child = new FakeChildProcess(4_103);
+      const otherDaemonPid = 4_203;
+      mockSpawn.mockImplementation(() => {
+        aliveProcesses.add(otherDaemonPid);
+        writeSession(otherDaemonPid, 3_103);
+        return child.asChildProcess();
+      });
+
+      await expect(ensureDaemon()).resolves.toEqual({ pid: otherDaemonPid, port: 3_103 });
+
+      expect(child.kill).toHaveBeenCalledOnce();
+      expect(child.kill).toHaveBeenCalledWith("SIGKILL");
+      expect(child.listenerCount("exit")).toBe(0);
+      expect(child.listenerCount("error")).toBe(0);
+      expect(mockFiles.has(CLI_SESSION_FILE)).toBe(true);
+      expect(mockFiles.has(DAEMON_STARTUP_LOCK_FILE)).toBe(false);
+    });
+
+    it("reaps a real detached redundant child before resolving", async () => {
+      const { spawn: realSpawn } =
+        await vi.importActual<typeof nodeChildProcess>("node:child_process");
+      const realChild = realSpawn(
+        process.execPath,
+        ["-e", "setTimeout(() => process.exit(0), 50)"],
+        { stdio: "ignore", detached: true },
+      );
+      aliveProcesses.add(process.pid);
+      mockSpawn.mockImplementation(() => {
+        writeSession(process.pid, 3_107);
+        return realChild;
+      });
+
+      try {
+        await expect(ensureDaemon()).resolves.toEqual({ pid: process.pid, port: 3_107 });
+        expect(realChild.exitCode !== null || realChild.signalCode !== null).toBe(true);
+      } finally {
+        if (realChild.exitCode === null && realChild.signalCode === null) {
+          realChild.kill("SIGKILL");
+        }
+      }
+    });
+
+    it("kills and reaps the child before rejecting on startup timeout", async () => {
+      vi.useFakeTimers();
+      const child = new FakeChildProcess(4_104);
+      mockSpawn.mockReturnValue(child.asChildProcess());
+
+      const startup = ensureDaemon();
+      const rejection = expect(startup).rejects.toThrow("Daemon failed to start within timeout");
+      await vi.advanceTimersByTimeAsync(DAEMON_STARTUP_TIMEOUT_MS);
+      await rejection;
+
+      expect(child.kill).toHaveBeenCalledWith("SIGKILL");
+      expect(child.listenerCount("exit")).toBe(0);
+      expect(child.listenerCount("error")).toBe(0);
+      expect(mockFiles.has(DAEMON_STARTUP_LOCK_FILE)).toBe(false);
+      expect(mockFiles.has(CLI_SESSION_FILE)).toBe(false);
+    });
+
+    it("cleans up the child and lock when startup emits an error", async () => {
+      const child = new FakeChildProcess(4_105);
+      mockSpawn.mockImplementation(() => {
+        queueMicrotask(() => child.emit("error", new Error("spawn failed")));
+        return child.asChildProcess();
+      });
+
+      await expect(ensureDaemon()).rejects.toThrow("spawn failed");
+
+      expect(child.kill).toHaveBeenCalledWith("SIGKILL");
+      expect(child.listenerCount("exit")).toBe(0);
+      expect(child.listenerCount("error")).toBe(0);
+      expect(mockFiles.has(DAEMON_STARTUP_LOCK_FILE)).toBe(false);
+    });
+  });
+
   describe("stripUndefined", () => {
     it("removes keys with undefined values", () => {
       expect(stripUndefined({ headed: true, cookies: undefined, url: "http://localhost" })).toEqual(
@@ -68,12 +375,6 @@ describe("browser-client", () => {
         writtenOutput += String(chunk);
         return true;
       });
-    });
-
-    afterEach(() => {
-      vi.restoreAllMocks();
-      mockMkdirSync.mockClear();
-      mockWriteFileSync.mockClear();
     });
 
     it("prints text content blocks to stdout", () => {

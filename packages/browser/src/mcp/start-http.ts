@@ -79,10 +79,12 @@ const httpServer = http.createServer(async (req, res) => {
 
 const removeSessionFile = () => {
   try {
+    const session: unknown = JSON.parse(fs.readFileSync(CLI_SESSION_FILE, "utf-8"));
+    if (!Predicate.isObject(session) || session.pid !== process.pid) {
+      return;
+    }
     fs.unlinkSync(CLI_SESSION_FILE);
-  } catch {
-    // HACK: best-effort cleanup — file may already be gone
-  }
+  } catch {}
 };
 
 const closeSession = Effect.gen(function* () {
@@ -91,8 +93,7 @@ const closeSession = Effect.gen(function* () {
 });
 
 registerProcessCleanup({
-  onShutdown: () =>
-    McpRuntime.runPromise(closeSession).finally(removeSessionFile),
+  onShutdown: () => McpRuntime.runPromise(closeSession).finally(removeSessionFile),
 });
 
 httpServer.listen(0, "127.0.0.1", () => {
