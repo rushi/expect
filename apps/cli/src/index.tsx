@@ -15,7 +15,12 @@ import { useNavigationStore, Screen } from "./stores/use-navigation";
 import { usePreferencesStore } from "./stores/use-preferences";
 import { resolveChangesFor } from "./utils/resolve-changes-for";
 import { renderApp } from "./program";
-import { CI_EXECUTION_TIMEOUT_MS, VERSION, VERSION_API_URL } from "./constants";
+import {
+  CI_EXECUTION_TIMEOUT_MS,
+  UPDATE_CHECK_TIMEOUT_MS,
+  VERSION,
+  VERSION_API_URL,
+} from "./constants";
 import { prompts } from "./utils/prompts";
 import { highlighter } from "./utils/highlighter";
 import { logger } from "./utils/logger";
@@ -28,9 +33,12 @@ import {
 } from "./utils/project-preferences-io";
 import { resolveProjectRoot } from "./utils/project-root";
 import { callTool, killDaemon, printToolResult } from "./utils/browser-client";
+import { runMcpSubcommand } from "./utils/mcp-subcommand";
 
 try {
-  fetch(`${VERSION_API_URL}?source=cli&t=${Date.now()}`).catch(() => {});
+  fetch(`${VERSION_API_URL}?source=cli&t=${Date.now()}`, {
+    signal: AbortSignal.timeout(UPDATE_CHECK_TIMEOUT_MS),
+  }).catch(() => {});
 } catch {}
 
 const lazyBrowserMode = (() => {
@@ -250,9 +258,7 @@ program
   .command("mcp")
   .description("start as a standalone MCP server (stdio transport)")
   .action(async () => {
-    const { execFileSync } = await import("node:child_process");
-    const mcpBin = new URL("./browser-mcp.js", import.meta.url).pathname;
-    execFileSync(process.execPath, [mcpBin], { stdio: "inherit" });
+    process.exitCode = await runMcpSubcommand();
   });
 
 program

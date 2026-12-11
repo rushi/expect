@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Text } from "ink";
 import { lerpColor } from "../../utils/lerp-color";
 import { SHIMMER_TICK_MS, SHIMMER_GRADIENT_WIDTH } from "../../constants";
@@ -18,18 +18,15 @@ export const TextShimmer = ({ text, baseColor, highlightColor, speed = 1 }: Text
   const textLengthRef = useRef(text.length);
   textLengthRef.current = text.length;
 
-  const startedRef = useRef(false);
-  if (!startedRef.current) {
-    startedRef.current = true;
-    setTimeout(() => {
-      setInterval(() => {
-        const upperBound = textLengthRef.current + SHIMMER_GRADIENT_WIDTH;
-        setPosition((previous) =>
-          previous >= upperBound ? -SHIMMER_GRADIENT_WIDTH : previous + speedRef.current,
-        );
-      }, SHIMMER_TICK_MS);
-    }, 0);
-  }
+  useEffect(() => {
+    const interval = setInterval(() => {
+      const upperBound = textLengthRef.current + SHIMMER_GRADIENT_WIDTH;
+      setPosition((previous) =>
+        previous >= upperBound ? -SHIMMER_GRADIENT_WIDTH : previous + speedRef.current,
+      );
+    }, SHIMMER_TICK_MS);
+    return () => clearInterval(interval);
+  }, []);
 
   return (
     <Text>

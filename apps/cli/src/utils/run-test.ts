@@ -193,9 +193,13 @@ export const runHeadless = (options: HeadlessRunOptions) =>
               } else {
                 ciReporter.timeoutError(error.timeoutMs);
               }
-              return Effect.sync(() => process.exit(1));
+              return Effect.succeed(undefined);
             }),
           );
+
+          if (finalExecuted === undefined) {
+            return "failed";
+          }
 
           printNewEvents(finalExecuted);
 

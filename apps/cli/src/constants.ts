@@ -44,6 +44,8 @@ export const PROJECT_SCAN_MAX_DEPTH = 3;
 
 export const CI_EXECUTION_TIMEOUT_MS = 30 * 60 * 1000;
 export const CI_HEARTBEAT_INTERVAL_MS = 60_000;
+export const SIGINT_EXIT_CODE = 130;
+export const SIGTERM_EXIT_CODE = 143;
 
 export const NPM_PACKAGE_NAME = "expect-cli";
 export const EXPECT_MCP_SERVER_NAME = "expect";
