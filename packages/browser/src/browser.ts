@@ -3,7 +3,7 @@ import type { Browser as BrowserProfile } from "@expect/cookies";
 import { chromium, webkit, firefox } from "playwright";
 import type { Locator, Page } from "playwright";
 import type { BrowserEngine } from "./types";
-import { Array as Arr, Effect, Layer, Option, ServiceMap } from "effect";
+import { Array as Arr, Effect, Exit, Layer, Option, ServiceMap } from "effect";
 
 import {
   AGENT_OVERLAY_CONTAINER_ID,
@@ -18,6 +18,7 @@ import {
   REF_PREFIX,
   SNAPSHOT_TIMEOUT_MS,
   CDP_CONNECT_TIMEOUT_MS,
+  BROWSER_CLOSE_TIMEOUT_MS,
 } from "./constants";
 import {
   BrowserLaunchError,
@@ -291,14 +292,29 @@ export class Browser extends ServiceMap.Service<Browser>()("@browser/Browser", {
           });
         }
 
-        return { browser, context, page, cleanup: Effect.void, isExternalBrowser: isCdpConnected };
+        return {
+          browser,
+          context,
+          page,
+          cleanup: Effect.void,
+          isExternalBrowser: isCdpConnected,
+        };
       });
 
       return yield* setupPage.pipe(
-        Effect.tapError(() => {
-          if (Option.isSome(cdpUrl)) return Effect.void;
+        Effect.onExit((exit) => {
+          if (Exit.isSuccess(exit)) {
+            return Effect.void;
+          }
           return Effect.tryPromise(() => browser.close()).pipe(
-            Effect.catchTag("UnknownError", () => Effect.void),
+            Effect.timeoutOrElse({
+              duration: `${BROWSER_CLOSE_TIMEOUT_MS} millis`,
+              onTimeout: () =>
+                Effect.logWarning("Timed out disconnecting browser after page setup failed"),
+            }),
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Failed to disconnect browser after page setup failed", { cause }),
+            ),
           );
         }),
       );

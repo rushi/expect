@@ -5,6 +5,8 @@ const {
   browserListMock,
   cookieExtractMock,
   launchMock,
+  connectOverCdpMock,
+  contextsMock,
   newContextMock,
   addCookiesMock,
   addInitScriptMock,
@@ -17,6 +19,8 @@ const {
   browserListMock: vi.fn(),
   cookieExtractMock: vi.fn(),
   launchMock: vi.fn(),
+  connectOverCdpMock: vi.fn(),
+  contextsMock: vi.fn(),
   newContextMock: vi.fn(),
   addCookiesMock: vi.fn(),
   addInitScriptMock: vi.fn(),
@@ -58,6 +62,7 @@ const firefoxLaunchMock = vi.hoisted(() => vi.fn());
 vi.mock("playwright", () => ({
   chromium: {
     launch: launchMock,
+    connectOverCDP: connectOverCdpMock,
   },
   webkit: {
     launch: webkitLaunchMock,
@@ -179,6 +184,51 @@ describe("Browser.createPage cookie reuse", () => {
     expect(cookieExtractMock).toHaveBeenCalledTimes(1);
     expect(cookieExtractMock).toHaveBeenCalledWith(heliumProfile);
     expect(addCookiesMock).toHaveBeenCalledWith([]);
+  });
+});
+
+describe("Browser.createPage cleanup", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    newPageMock.mockRejectedValue(new Error("newPage failed"));
+    addInitScriptMock.mockResolvedValue(undefined);
+    pagesMock.mockReturnValue([]);
+    closeMock.mockResolvedValue(undefined);
+    newContextMock.mockResolvedValue({
+      newPage: newPageMock,
+      addCookies: addCookiesMock,
+      addInitScript: addInitScriptMock,
+      pages: pagesMock,
+    });
+    launchMock.mockResolvedValue({ newContext: newContextMock, close: closeMock });
+    contextsMock.mockReturnValue([
+      {
+        newPage: newPageMock,
+        addCookies: addCookiesMock,
+        addInitScript: addInitScriptMock,
+        pages: pagesMock,
+      },
+    ]);
+    connectOverCdpMock.mockResolvedValue({ contexts: contextsMock, close: closeMock });
+    defaultBrowserMock.mockReturnValue(Effect.succeed(Option.none()));
+  });
+
+  it("closes a launched browser when page setup fails", async () => {
+    await expect(runBrowser((browser) => browser.createPage(undefined))).rejects.toThrow(
+      "newPage failed",
+    );
+
+    expect(closeMock).toHaveBeenCalledOnce();
+  });
+
+  it("disconnects an external CDP browser when page setup fails", async () => {
+    await expect(
+      runBrowser((browser) =>
+        browser.createPage(undefined, { cdpUrl: Option.some("ws://127.0.0.1:9222") }),
+      ),
+    ).rejects.toThrow("newPage failed");
+
+    expect(closeMock).toHaveBeenCalledOnce();
   });
 });
 

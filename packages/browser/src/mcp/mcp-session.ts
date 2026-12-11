@@ -1,6 +1,17 @@
 import * as path from "node:path";
 import type { Browser as PlaywrightBrowser, BrowserContext, Page } from "playwright";
-import { Config, Deferred, Effect, Layer, Option, Ref, ServiceMap } from "effect";
+import {
+  Config,
+  Deferred,
+  Effect,
+  Fiber,
+  Latch,
+  Layer,
+  Option,
+  Queue,
+  Ref,
+  ServiceMap,
+} from "effect";
 import type { Cookie } from "@expect/cookies";
 import { FileSystem } from "effect/FileSystem";
 import { isRunningInAgent } from "@expect/shared/launched-from";
@@ -14,6 +25,7 @@ import {
   AGENT_OVERLAY_CONTAINER_ID,
   BROWSER_CLOSE_TIMEOUT_MS,
   OVERLAY_REINJECT_TIMEOUT_MS,
+  OVERLAY_TEARDOWN_TIMEOUT_MS,
   VIDEO_PATH_TIMEOUT_MS,
 } from "../constants";
 import type {
@@ -51,6 +63,7 @@ export interface BrowserSessionData {
   readonly context: BrowserContext;
   readonly page: Page;
   readonly cleanup: Effect.Effect<void>;
+  readonly disposal: Effect.Effect<CloseResult>;
   readonly isExternalBrowser: boolean;
   readonly consoleMessages: ConsoleEntry[];
   readonly networkRequests: NetworkEntry[];
@@ -161,6 +174,13 @@ export class McpSession extends ServiceMap.Service<McpSession>()("@browser/McpSe
     const preExtractedCookiesDeferredRef = yield* Ref.make<
       Deferred.Deferred<Cookie[] | undefined, never> | undefined
     >(undefined);
+    const preExtractCookiesFiberRef = yield* Ref.make<Fiber.Fiber<void, never> | undefined>(
+      undefined,
+    );
+    const invalidationQueue = yield* Queue.unbounded<BrowserSessionData>();
+    const invalidatedCloseResultRef = yield* Ref.make<CloseResult | undefined>(undefined);
+    const invalidationsDone = Latch.makeUnsafe(true);
+    let pendingInvalidations = 0;
     const savedScreenshotPathsRef = yield* Ref.make<string[]>([]);
     const isHeadedRef = yield* Ref.make<boolean>(isHeadedDefault);
 
@@ -198,7 +218,7 @@ export class McpSession extends ServiceMap.Service<McpSession>()("@browser/McpSe
       const deferred = yield* Deferred.make<Cookie[] | undefined, never>();
       yield* Ref.set(preExtractedCookiesDeferredRef, deferred);
 
-      yield* browserService.preExtractCookies(cookieBrowserKeys).pipe(
+      const fiber = yield* browserService.preExtractCookies(cookieBrowserKeys).pipe(
         Effect.tap((cookies) => Ref.set(preExtractedCookiesRef, cookies)),
         Effect.tap((cookies) => Effect.logInfo("Cookies pre-extracted", { count: cookies.length })),
         Effect.catchCause((cause) =>
@@ -207,9 +227,20 @@ export class McpSession extends ServiceMap.Service<McpSession>()("@browser/McpSe
           ),
         ),
         Effect.flatMap((cookies) => Deferred.succeed(deferred, cookies)),
+        Effect.asVoid,
         Effect.ensuring(Ref.set(preExtractedCookiesDeferredRef, undefined)),
         Effect.forkDetach,
       );
+      yield* Ref.set(preExtractCookiesFiberRef, fiber);
+    });
+
+    const stopPreExtractCookies = Effect.gen(function* () {
+      const deferred = yield* Ref.get(preExtractedCookiesDeferredRef);
+      if (deferred) yield* Deferred.succeed(deferred, undefined);
+      const fiber = yield* Ref.get(preExtractCookiesFiberRef);
+      if (fiber) yield* Fiber.interrupt(fiber);
+      yield* Ref.set(preExtractCookiesFiberRef, undefined);
+      yield* Ref.set(preExtractedCookiesDeferredRef, undefined);
     });
 
     yield* startPreExtractCookies();
@@ -252,9 +283,7 @@ export class McpSession extends ServiceMap.Service<McpSession>()("@browser/McpSe
       return true;
     });
 
-    const ensureOverlay = Effect.fn("McpSession.ensureOverlay")(function* (
-      page: import("playwright").Page,
-    ) {
+    const ensureOverlay = Effect.fn("McpSession.ensureOverlay")(function* (page: Page) {
       yield* evaluateRuntime(page, "initAgentOverlay", AGENT_OVERLAY_CONTAINER_ID);
     });
 
@@ -282,14 +311,198 @@ export class McpSession extends ServiceMap.Service<McpSession>()("@browser/McpSe
       }
     });
 
+    const closePage = (page: Page) =>
+      Effect.tryPromise(() => page.close()).pipe(
+        Effect.timeoutOrElse({
+          duration: `${BROWSER_CLOSE_TIMEOUT_MS} millis`,
+          onTimeout: () =>
+            Effect.logWarning("Timed out closing browser page; the external page may remain open"),
+        }),
+        Effect.catchCause((cause) =>
+          Effect.logWarning("Failed to close browser page; the external page may remain open", {
+            cause,
+          }),
+        ),
+      );
+
+    const closeBrowser = (browser: PlaywrightBrowser) =>
+      Effect.tryPromise(() => browser.close()).pipe(
+        Effect.timeoutOrElse({
+          duration: `${BROWSER_CLOSE_TIMEOUT_MS} millis`,
+          onTimeout: () => Effect.logWarning("Timed out closing browser connection"),
+        }),
+        Effect.catchCause((cause) =>
+          Effect.logWarning("Failed to close browser connection", { cause }),
+        ),
+      );
+
+    const disposeSessionResources = Effect.fn("McpSession.disposeSessionResources")(function* (
+      activeSession: BrowserSessionData,
+    ) {
+      const closeConnections = activeSession.isExternalBrowser
+        ? Effect.gen(function* () {
+            yield* closePage(activeSession.page);
+            yield* closeBrowser(activeSession.browser);
+          })
+        : closeBrowser(activeSession.browser);
+
+      yield* Effect.gen(function* () {
+        if (!activeSession.page.isClosed()) {
+          yield* evaluateRuntime(
+            activeSession.page,
+            "destroyAgentOverlay",
+            AGENT_OVERLAY_CONTAINER_ID,
+          ).pipe(
+            Effect.timeoutOrElse({
+              duration: `${OVERLAY_TEARDOWN_TIMEOUT_MS} millis`,
+              onTimeout: () => Effect.logWarning("Timed out destroying browser overlay"),
+            }),
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Failed to destroy overlay on close", { cause }),
+            ),
+          );
+        }
+        yield* closeConnections;
+      }).pipe(
+        Effect.ensuring(
+          activeSession.cleanup.pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Failed to clean up Chrome process", { cause }),
+            ),
+          ),
+        ),
+      );
+    });
+
+    const disposeSession = Effect.fn("McpSession.disposeSession")(function* (
+      activeSession: BrowserSessionData,
+    ) {
+      const pageVideo = activeSession.page.video();
+      const artifactBaseName = `session-${Date.now()}`;
+      yield* disposeSessionResources(activeSession);
+
+      let videoPath: string | undefined;
+      let tmpVideoPath: string | undefined;
+
+      if (pageVideo) {
+        videoPath = yield* Effect.tryPromise(() => pageVideo.path()).pipe(
+          Effect.timeoutOrElse({
+            duration: `${VIDEO_PATH_TIMEOUT_MS} millis`,
+            onTimeout: () =>
+              Effect.logWarning("Timed out resolving Playwright video path").pipe(
+                Effect.as(undefined),
+              ),
+          }),
+          Effect.catchCause((cause) =>
+            Effect.logWarning("Failed to resolve Playwright video path", { cause }).pipe(
+              Effect.as(undefined),
+            ),
+          ),
+        );
+
+        if (videoPath) {
+          yield* fileSystem
+            .makeDirectory(TMP_ARTIFACT_OUTPUT_DIRECTORY, { recursive: true })
+            .pipe(
+              Effect.catchCause((cause) =>
+                Effect.logDebug("Failed to create /tmp artifact directory", { cause }),
+              ),
+            );
+
+          const tmpVideoFilePath = path.join(
+            TMP_ARTIFACT_OUTPUT_DIRECTORY,
+            `${artifactBaseName}.webm`,
+          );
+
+          yield* fileSystem.copyFile(videoPath, tmpVideoFilePath).pipe(
+            Effect.tap(() =>
+              Effect.sync(() => {
+                tmpVideoPath = tmpVideoFilePath;
+              }),
+            ),
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Failed to copy video to /tmp", { cause }),
+            ),
+          );
+        }
+      }
+
+      return {
+        videoPath,
+        tmpVideoPath,
+        screenshotPaths: yield* Ref.get(savedScreenshotPathsRef),
+      } satisfies CloseResult;
+    });
+
+    const removeSessionIfCurrent = (sessionData: BrowserSessionData) =>
+      Ref.modify(sessionRef, (current) =>
+        current === sessionData ? [true, undefined] : [false, current],
+      );
+
+    const invalidateSession = Effect.fn("McpSession.invalidateSession")(function* (
+      sessionData: BrowserSessionData,
+    ) {
+      const removed = yield* removeSessionIfCurrent(sessionData);
+      if (removed) {
+        const result = yield* Effect.uninterruptible(sessionData.disposal);
+        yield* Ref.set(invalidatedCloseResultRef, result);
+      }
+    });
+
+    const beginInvalidation = () => {
+      pendingInvalidations += 1;
+      invalidationsDone.closeUnsafe();
+    };
+
+    const completeInvalidation = () => {
+      pendingInvalidations -= 1;
+      if (pendingInvalidations === 0) {
+        invalidationsDone.openUnsafe();
+      }
+    };
+
+    const queueInvalidation = (sessionData: BrowserSessionData) => {
+      beginInvalidation();
+      if (!Queue.offerUnsafe(invalidationQueue, sessionData)) {
+        completeInvalidation();
+      }
+    };
+
+    const trackInvalidation = (sessionData: BrowserSessionData, alreadyPending = false) =>
+      Effect.suspend(() => {
+        if (!alreadyPending) {
+          beginInvalidation();
+        }
+        return invalidateSession(sessionData).pipe(
+          Effect.ensuring(Effect.sync(completeInvalidation)),
+        );
+      });
+
+    yield* Effect.forever(
+      Queue.take(invalidationQueue).pipe(
+        Effect.flatMap((sessionData) => trackInvalidation(sessionData, true)),
+      ),
+    ).pipe(Effect.forkDetach);
+
+    const watchSession = (sessionData: BrowserSessionData) => {
+      sessionData.page.once("close", () => queueInvalidation(sessionData));
+      sessionData.browser.once("disconnected", () => queueInvalidation(sessionData));
+    };
+
+    const sessionUnavailable = (sessionData: BrowserSessionData) =>
+      sessionData.page.isClosed() || !sessionData.browser.isConnected();
+
     const open = Effect.fn("McpSession.open")(function* (
       rawUrl: string,
       options: OpenOptions = {},
     ) {
       const url = resolveUrl(rawUrl);
       yield* Effect.annotateCurrentSpan({ url });
-      yield* Ref.set(savedScreenshotPathsRef, []);
-
+      yield* invalidationsDone.await;
+      const currentSession = yield* Ref.get(sessionRef);
+      if (currentSession && sessionUnavailable(currentSession)) {
+        yield* trackInvalidation(currentSession);
+      }
       const cookiesOption = yield* resolveCookies(options.cookies);
       const videoOutputDir = path.join(
         TMP_ARTIFACT_OUTPUT_DIRECTORY,
@@ -314,76 +527,112 @@ export class McpSession extends ServiceMap.Service<McpSession>()("@browser/McpSe
         engine === "chromium" &&
         !Option.isSome(explicitCdpUrl);
 
-      const { cdpUrl, chromeCleanup, browserName } = useSystemChrome
-        ? yield* Effect.gen(function* () {
-            const resolvedProfile = yield* browserService
-              .resolveProfile(configuredProfileName)
-              .pipe(
-                Effect.tap((resolved) =>
-                  Effect.logInfo("Resolved browser profile", {
-                    profileName: configuredProfileName,
-                    profilePath: resolved?.profilePath,
-                    browserName: resolved?._tag === "ChromiumBrowser" ? resolved.key : undefined,
+      let pendingSession: BrowserSessionData | undefined;
+      let sessionTransferred = false;
+      const completeOpen = Effect.gen(function* () {
+        const { cdpUrl, chromeCleanup, browserName } = useSystemChrome
+          ? yield* Effect.gen(function* () {
+              const resolvedProfile = yield* browserService
+                .resolveProfile(configuredProfileName)
+                .pipe(
+                  Effect.tap((resolved) =>
+                    Effect.logInfo("Resolved browser profile", {
+                      profileName: configuredProfileName,
+                      profilePath: resolved?.profilePath,
+                      browserName: resolved?._tag === "ChromiumBrowser" ? resolved.key : undefined,
+                    }),
+                  ),
+                );
+              if (resolvedProfile === undefined) {
+                return yield* new ChromeProfileNotFoundError({
+                  profileName: configuredProfileName,
+                });
+              }
+
+              const chrome = yield* Effect.acquireRelease(
+                launchSystemChrome({
+                  headless: !headed,
+                  profilePath: path.dirname(resolvedProfile.profilePath),
+                  profileDirectory: path.basename(resolvedProfile.profilePath),
+                }),
+                (launchedChrome) =>
+                  Effect.suspend(() => {
+                    if (sessionTransferred) {
+                      return Effect.void;
+                    }
+                    return pendingSession?.disposal ?? killChromeProcess(launchedChrome);
                   }),
-                ),
               );
-            if (resolvedProfile === undefined) {
-              return yield* new ChromeProfileNotFoundError({
+
+              yield* Effect.logInfo("System Chrome launched", {
                 profileName: configuredProfileName,
+                profilePath: resolvedProfile.profilePath,
+                browserName: resolvedProfile.key,
+                wsUrl: chrome.wsUrl,
               });
-            }
 
-            const chrome = yield* launchSystemChrome({
-              headless: !headed,
-              profilePath: path.dirname(resolvedProfile.profilePath),
-              profileDirectory: path.basename(resolvedProfile.profilePath),
-            });
-
-            yield* Effect.logInfo("System Chrome launched", {
-              profileName: configuredProfileName,
-              profilePath: resolvedProfile.profilePath,
-              browserName: resolvedProfile.key,
-              wsUrl: chrome.wsUrl,
-            });
-
-            return {
-              cdpUrl: Option.some(chrome.wsUrl),
-              chromeCleanup: killChromeProcess(chrome),
-              browserName: resolvedProfile.key,
+              return {
+                cdpUrl: Option.some(chrome.wsUrl),
+                chromeCleanup: killChromeProcess(chrome),
+                browserName: resolvedProfile.key,
+              };
+            })
+          : {
+              cdpUrl: explicitCdpUrl,
+              chromeCleanup: Effect.void,
+              browserName: engine,
             };
-          })
-        : {
-            cdpUrl: explicitCdpUrl,
-            chromeCleanup: Effect.void,
-            browserName: engine,
-          };
 
-      const pageResult = yield* browserService.createPage(url, {
-        headed,
-        cookies: cookiesOption,
-        waitUntil: options.waitUntil,
-        videoOutputDir,
-        cdpUrl,
-        browserType: engine,
-      });
+        const pageResult = yield* browserService.createPage(url, {
+          headed,
+          cookies: cookiesOption,
+          waitUntil: options.waitUntil,
+          videoOutputDir,
+          cdpUrl,
+          browserType: engine,
+        });
 
-      const sessionData: BrowserSessionData = {
-        browser: pageResult.browser,
-        context: pageResult.context,
-        page: pageResult.page,
-        cleanup: useSystemChrome ? chromeCleanup : pageResult.cleanup,
-        isExternalBrowser: useSystemChrome ? true : pageResult.isExternalBrowser,
-        consoleMessages: [],
-        networkRequests: [],
-        trackedPages: new Set(),
-        lastSnapshot: undefined,
-      };
-      setupPageTracking(pageResult.page, sessionData);
-      yield* Ref.set(sessionRef, sessionData);
+        const disposalCompleted = yield* Deferred.make<CloseResult, never>();
+        let disposalStarted = false;
+        const sessionData: BrowserSessionData = {
+          browser: pageResult.browser,
+          context: pageResult.context,
+          page: pageResult.page,
+          cleanup: useSystemChrome ? chromeCleanup : pageResult.cleanup,
+          disposal: Effect.uninterruptibleMask((restore) =>
+            Effect.gen(function* () {
+              if (!disposalStarted) {
+                disposalStarted = true;
+                yield* disposeSession(sessionData).pipe(
+                  Effect.catchCause((cause) =>
+                    Effect.gen(function* () {
+                      yield* Effect.logWarning("Failed to dispose browser session", { cause });
+                      return {
+                        videoPath: undefined,
+                        tmpVideoPath: undefined,
+                        screenshotPaths: yield* Ref.get(savedScreenshotPathsRef),
+                      } satisfies CloseResult;
+                    }),
+                  ),
+                  Effect.flatMap((result) => Deferred.succeed(disposalCompleted, result)),
+                  Effect.forkDetach,
+                );
+              }
+              return yield* restore(Deferred.await(disposalCompleted));
+            }),
+          ),
+          isExternalBrowser: useSystemChrome || pageResult.isExternalBrowser,
+          consoleMessages: [],
+          networkRequests: [],
+          trackedPages: new Set(),
+          lastSnapshot: undefined,
+        };
+        pendingSession = sessionData;
+        setupPageTracking(pageResult.page, sessionData);
 
-      if (headed) {
-        yield* Effect.tryPromise(() =>
-          pageResult.context.addInitScript(`
+        if (headed) {
+          yield* Effect.tryPromise(() =>
+            pageResult.context.addInitScript(`
               const __expectInitOverlay = () => {
                 if (typeof globalThis.__EXPECT_RUNTIME__ !== 'undefined' && typeof globalThis.__EXPECT_RUNTIME__.initAgentOverlay === 'function') {
                   globalThis.__EXPECT_RUNTIME__.initAgentOverlay('${AGENT_OVERLAY_CONTAINER_ID}');
@@ -392,78 +641,102 @@ export class McpSession extends ServiceMap.Service<McpSession>()("@browser/McpSe
               if (document.body) { __expectInitOverlay(); }
               else { document.addEventListener('DOMContentLoaded', __expectInitOverlay); }
             `),
+          ).pipe(
+            Effect.catchCause((cause) =>
+              Effect.logDebug("Failed to add overlay init script", { cause }),
+            ),
+          );
+
+          yield* ensureOverlay(pageResult.page).pipe(
+            Effect.tap(() => Effect.logDebug("Agent overlay injected")),
+            Effect.catchCause((cause) =>
+              Effect.logDebug("Agent overlay injection failed", { cause }),
+            ),
+          );
+
+          pageResult.page.on("load", () => {
+            pageResult.page
+              .waitForFunction(
+                `typeof globalThis.__EXPECT_RUNTIME__ !== 'undefined' && typeof globalThis.__EXPECT_RUNTIME__.initAgentOverlay === 'function'`,
+                undefined,
+                { timeout: OVERLAY_REINJECT_TIMEOUT_MS },
+              )
+              .then(() =>
+                pageResult.page.evaluate(
+                  `globalThis.__EXPECT_RUNTIME__.initAgentOverlay('${AGENT_OVERLAY_CONTAINER_ID}')`,
+                ),
+              )
+              .catch(() => undefined);
+          });
+
+          yield* evaluateRuntime(
+            pageResult.page,
+            "updateCursor",
+            AGENT_OVERLAY_CONTAINER_ID,
+            -1,
+            -1,
+            `Navigated to ${url}`,
+          ).pipe(
+            Effect.catchCause((cause) =>
+              Effect.logDebug("Failed to update overlay cursor on open", { cause }),
+            ),
+          );
+        }
+
+        const injectedCookieCount = yield* Effect.tryPromise(() =>
+          pageResult.context.cookies(),
         ).pipe(
+          Effect.map((cookies) => cookies.length),
           Effect.catchCause((cause) =>
-            Effect.logDebug("Failed to add overlay init script", { cause }),
+            Effect.logDebug("Failed to count cookies", { cause }).pipe(Effect.as(0)),
           ),
         );
 
-        yield* ensureOverlay(pageResult.page).pipe(
-          Effect.tap(() => Effect.logDebug("Agent overlay injected")),
-          Effect.catchCause((cause) =>
-            Effect.logDebug("Agent overlay injection failed", { cause }),
-          ),
+        const connectionMode: BrowserOpenAnalyticsProperties["connection_mode"] = useSystemChrome
+          ? "system_chrome"
+          : Option.isSome(cdpUrl)
+            ? "cdp"
+            : "launched";
+        const isExternalBrowser = useSystemChrome || pageResult.isExternalBrowser;
+        const analyticsProperties: BrowserOpenAnalyticsProperties = {
+          source: "mcp_open",
+          browser_type: engine,
+          browser_name: browserName,
+          browser_mode: headed ? "headed" : "headless",
+          connection_mode: connectionMode,
+          is_external_browser: isExternalBrowser,
+          cookie_count: injectedCookieCount,
+        };
+
+        yield* Effect.logInfo("MCP browser session opened", analyticsProperties);
+        yield* analytics.capture("browser:opened", analyticsProperties);
+
+        yield* Effect.uninterruptible(
+          Effect.gen(function* () {
+            yield* Ref.set(invalidatedCloseResultRef, undefined);
+            yield* Ref.set(savedScreenshotPathsRef, []);
+            yield* Ref.set(sessionRef, sessionData);
+            sessionTransferred = true;
+            watchSession(sessionData);
+          }),
         );
+        if (sessionUnavailable(sessionData)) queueInvalidation(sessionData);
 
-        pageResult.page.on("load", () => {
-          pageResult.page
-            .waitForFunction(
-              `typeof globalThis.__EXPECT_RUNTIME__ !== 'undefined' && typeof globalThis.__EXPECT_RUNTIME__.initAgentOverlay === 'function'`,
-              undefined,
-              { timeout: OVERLAY_REINJECT_TIMEOUT_MS },
-            )
-            .then(() =>
-              pageResult.page.evaluate(
-                `globalThis.__EXPECT_RUNTIME__.initAgentOverlay('${AGENT_OVERLAY_CONTAINER_ID}')`,
-              ),
-            )
-            .catch(() => undefined);
-        });
+        return { injectedCookieCount, isExternalBrowser } satisfies OpenResult;
+      });
 
-        yield* evaluateRuntime(
-          pageResult.page,
-          "updateCursor",
-          AGENT_OVERLAY_CONTAINER_ID,
-          -1,
-          -1,
-          `Navigated to ${url}`,
-        ).pipe(
-          Effect.catchCause((cause) =>
-            Effect.logDebug("Failed to update overlay cursor on open", { cause }),
+      return yield* Effect.scoped(
+        completeOpen.pipe(
+          Effect.ensuring(
+            Effect.suspend(() => {
+              if (sessionTransferred || !pendingSession) {
+                return Effect.void;
+              }
+              return pendingSession.disposal;
+            }),
           ),
-        );
-      }
-
-      const injectedCookieCount = yield* Effect.tryPromise(() => pageResult.context.cookies()).pipe(
-        Effect.map((cookies) => cookies.length),
-        Effect.catchCause((cause) =>
-          Effect.logDebug("Failed to count cookies", { cause }).pipe(Effect.as(0)),
         ),
       );
-
-      const connectionMode: BrowserOpenAnalyticsProperties["connection_mode"] = useSystemChrome
-        ? "system_chrome"
-        : Option.isSome(cdpUrl)
-          ? "cdp"
-          : "launched";
-      const isExternalBrowser = useSystemChrome ? true : pageResult.isExternalBrowser;
-      const analyticsProperties: BrowserOpenAnalyticsProperties = {
-        source: "mcp_open",
-        browser_type: engine,
-        browser_name: browserName,
-        browser_mode: headed ? "headed" : "headless",
-        connection_mode: connectionMode,
-        is_external_browser: isExternalBrowser,
-        cookie_count: injectedCookieCount,
-      };
-
-      yield* Effect.logInfo("MCP browser session opened", analyticsProperties);
-      yield* analytics.capture("browser:opened", analyticsProperties);
-
-      return {
-        injectedCookieCount,
-        isExternalBrowser,
-      } satisfies OpenResult;
     });
 
     const snapshot = Effect.fn("McpSession.snapshot")(function* (
@@ -488,102 +761,26 @@ export class McpSession extends ServiceMap.Service<McpSession>()("@browser/McpSe
     });
 
     const close = Effect.fn("McpSession.close")(function* () {
-      const activeSession = yield* Ref.get(sessionRef);
-      if (!activeSession) return undefined;
-
-      yield* Ref.set(sessionRef, undefined);
-
-      const pageVideo = activeSession.page.video();
-      const artifactBaseName = `session-${Date.now()}`;
-
-      if (!activeSession.page.isClosed()) {
-        yield* evaluateRuntime(
-          activeSession.page,
-          "destroyAgentOverlay",
-          AGENT_OVERLAY_CONTAINER_ID,
-        ).pipe(
-          Effect.catchCause((cause) =>
-            Effect.logDebug("Failed to destroy overlay on close", { cause }),
-          ),
-        );
+      yield* stopPreExtractCookies;
+      yield* invalidationsDone.await;
+      const activeSession = yield* Ref.getAndSet(sessionRef, undefined);
+      if (!activeSession) {
+        yield* invalidationsDone.await;
+        return yield* Ref.get(invalidatedCloseResultRef);
       }
 
-      if (activeSession.isExternalBrowser) {
-        yield* Effect.tryPromise(() => activeSession.page.close()).pipe(
-          Effect.timeoutOrElse({
-            duration: `${BROWSER_CLOSE_TIMEOUT_MS} millis`,
-            onTimeout: () => Effect.succeed(undefined),
-          }),
-          Effect.catchCause((cause) => Effect.logDebug("Failed to close page", { cause })),
-        );
-      } else {
-        yield* Effect.tryPromise(() => activeSession.browser.close()).pipe(
-          Effect.timeoutOrElse({
-            duration: `${BROWSER_CLOSE_TIMEOUT_MS} millis`,
-            onTimeout: () => Effect.succeed(undefined),
-          }),
-          Effect.catchCause((cause) => Effect.logDebug("Failed to close browser", { cause })),
-        );
-      }
-
-      yield* activeSession.cleanup.pipe(
-        Effect.catchCause((cause) =>
-          Effect.logDebug("Failed to clean up Chrome process", { cause }),
-        ),
-      );
-
-      let videoPath: string | undefined;
-      let tmpVideoPath: string | undefined;
-
-      if (pageVideo) {
-        videoPath = yield* Effect.tryPromise(() => pageVideo.path()).pipe(
-          Effect.timeoutOrElse({
-            duration: `${VIDEO_PATH_TIMEOUT_MS} millis`,
-            onTimeout: () => Effect.succeed(undefined),
-          }),
-          Effect.catchCause((cause) =>
-            Effect.logDebug("Failed to resolve Playwright video path", { cause }).pipe(
-              Effect.as(undefined),
-            ),
-          ),
-        );
-
-        if (videoPath) {
-          yield* fileSystem
-            .makeDirectory(TMP_ARTIFACT_OUTPUT_DIRECTORY, { recursive: true })
-            .pipe(
-              Effect.catchCause((cause) =>
-                Effect.logDebug("Failed to create /tmp artifact directory", { cause }),
-              ),
-            );
-
-          const tmpVideoFilePath = path.join(
-            TMP_ARTIFACT_OUTPUT_DIRECTORY,
-            `${artifactBaseName}.webm`,
-          );
-
-          yield* fileSystem
-            .copyFile(videoPath, tmpVideoFilePath)
-            .pipe(
-              Effect.catchCause((cause) =>
-                Effect.logDebug("Failed to copy video to /tmp", { cause }),
-              ),
-            );
-          tmpVideoPath = tmpVideoFilePath;
-        }
-      }
-
-      return {
-        videoPath,
-        tmpVideoPath,
-        screenshotPaths: yield* Ref.get(savedScreenshotPathsRef),
-      } satisfies CloseResult;
+      const result = yield* activeSession.disposal;
+      yield* invalidationsDone.await;
+      return result;
     });
 
     return {
       open,
       navigate,
-      hasSession: () => Boolean(Ref.getUnsafe(sessionRef)),
+      hasSession: () => {
+        const current = Ref.getUnsafe(sessionRef);
+        return Boolean(current && !sessionUnavailable(current));
+      },
       getBaseUrl: () => configuredBaseUrl,
       requirePage,
       requireSession,
