@@ -202,7 +202,7 @@ export const createBrowserMcpServer = <E>(
   runtime: ManagedRuntime.ManagedRuntime<McpSession | OverlayController | FileSystem, E>,
 ) => {
   const runMcp =
-    (signal: AbortSignal) =>
+    (signal?: AbortSignal) =>
     <A>(effect: Effect.Effect<A, unknown, McpSession | OverlayController | FileSystem>) =>
       runtime.runPromise(effect, { signal });
 
@@ -255,13 +255,15 @@ export const createBrowserMcpServer = <E>(
             return textResult(`Navigated to ${url}`);
           }
 
-          const result = yield* session.open(url, {
-            headed,
-            cookies,
-            waitUntil,
-            cdpUrl: Option.fromNullishOr(cdp),
-            browserType,
-          });
+          const result = yield* session
+            .open(url, {
+              headed,
+              cookies,
+              waitUntil,
+              cdpUrl: Option.fromNullishOr(cdp),
+              browserType,
+            })
+            .pipe(Effect.uninterruptible);
           const engineSuffix = browserType && browserType !== "chromium" ? ` [${browserType}]` : "";
           const cdpSuffix = cdp ? ` (connected via CDP: ${cdp})` : "";
           const chromeSuffix = result.isExternalBrowser ? " (live Chrome)" : "";
@@ -297,8 +299,8 @@ export const createBrowserMcpServer = <E>(
           ),
       },
     },
-    ({ code, description, snapshotAfter }, { signal }) =>
-      runMcp(signal)(
+    ({ code, description, snapshotAfter }) =>
+      runMcp()(
         Effect.gen(function* () {
           const session = yield* McpSession;
           const overlay = yield* OverlayController;

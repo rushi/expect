@@ -9,11 +9,10 @@ import {
   type ToolResult,
 } from "../src/utils/browser-client";
 import { CLI_SESSION_FILE, TMP_ARTIFACT_OUTPUT_DIRECTORY } from "@expect/browser/mcp";
+import { DAEMON_HEALTH_TIMEOUT_MS, DAEMON_TOOL_TIMEOUT_MS } from "../src/constants";
 
 const DAEMON_STARTUP_LOCK_FILE = `${CLI_SESSION_FILE}.startup.lock`;
 const DAEMON_STARTUP_TIMEOUT_MS = 15_000;
-const DAEMON_HEALTH_TIMEOUT_MS = 1_000;
-const DAEMON_TOOL_TIMEOUT_MS = 120_000;
 const mockFetch = vi.fn();
 const mockFiles = new Map<string, string>();
 const mockFileMtimes = new Map<string, number>();
@@ -137,13 +136,13 @@ const hangUntilAborted = (init?: RequestInit) =>
     init?.signal?.addEventListener("abort", () => reject(init.signal?.reason));
   });
 
-const headersThenStalledBody = (init?: RequestInit, status = 200) => {
-  const stall = () =>
-    new Promise<never>((_resolve, reject) => {
-      init?.signal?.addEventListener("abort", () => reject(init.signal?.reason));
-    });
-  return { ok: status < 400, status, json: stall, text: stall } as unknown as Response;
-};
+const headersThenStalledBody = (init?: RequestInit) =>
+  ({
+    ok: true,
+    status: 200,
+    json: () => hangUntilAborted(init),
+    text: () => hangUntilAborted(init),
+  }) as unknown as Response;
 
 const getRequestPort = (input: unknown) => new URL(String(input)).port;
 
@@ -162,6 +161,7 @@ beforeEach(() => {
   aliveProcesses.clear();
   vi.clearAllMocks();
   mockSpawn.mockReset();
+  vi.spyOn(console, "error").mockImplementation(() => {});
   vi.spyOn(process, "kill").mockImplementation((pid: number, signal?: string | number) => {
     if (signal === 0 && !aliveProcesses.has(pid)) {
       throw Object.assign(new Error("Process not found"), { code: "ESRCH" });
@@ -390,6 +390,9 @@ describe("browser-client", () => {
       expect(replacement.kill).not.toHaveBeenCalled();
       expect(process.kill).not.toHaveBeenCalledWith(5_001, "SIGTERM");
       expect(process.kill).not.toHaveBeenCalledWith(5_001, "SIGKILL");
+      expect(console.error).toHaveBeenCalledWith(
+        "Replacing unresponsive daemon pid 5001; it may still be running (kill 5001).",
+      );
     });
 
     it("replaces a daemon whose health response sends headers but never finishes the body", async () => {
@@ -485,7 +488,7 @@ describe("browser-client", () => {
       await vi.advanceTimersByTimeAsync(1);
       await vi.advanceTimersByTimeAsync(DAEMON_TOOL_TIMEOUT_MS);
 
-      expect(settled).toContain("Tool open timed out after 120s");
+      expect(settled).toContain(`Tool open timed out after ${DAEMON_TOOL_TIMEOUT_MS / 1000}s`);
       expect(settled).toContain("expect close");
     });
 
@@ -512,7 +515,33 @@ describe("browser-client", () => {
       await vi.advanceTimersByTimeAsync(1);
       await vi.advanceTimersByTimeAsync(DAEMON_TOOL_TIMEOUT_MS);
 
-      expect(settled).toContain("Tool screenshot timed out after 120s");
+      expect(settled).toContain(
+        `Tool screenshot timed out after ${DAEMON_TOOL_TIMEOUT_MS / 1000}s`,
+      );
+    });
+
+    it("lets playwright scripts run beyond the shared tool timeout", async () => {
+      vi.useFakeTimers();
+      aliveProcesses.add(6_041);
+      writeSession(6_041, 3_641);
+      const toolResponse = Promise.withResolvers<Response>();
+      mockFetch.mockImplementation((input: unknown) => {
+        if (String(input).endsWith("/health")) {
+          return Promise.resolve(healthyResponse(6_041));
+        }
+        return toolResponse.promise;
+      });
+
+      const running = callTool("playwright", { code: "return undefined" });
+      await vi.advanceTimersByTimeAsync(1);
+      await vi.advanceTimersByTimeAsync(DAEMON_TOOL_TIMEOUT_MS);
+
+      expect(mockFetch).toHaveBeenCalledWith(
+        "http://127.0.0.1:3641/playwright",
+        expect.objectContaining({ method: "POST" }),
+      );
+      toolResponse.resolve(Response.json({ content: [] }));
+      await expect(running).resolves.toEqual({ content: [] });
     });
 
     it("keeps the daemon error body for a non-ok tool response", async () => {

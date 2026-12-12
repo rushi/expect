@@ -314,17 +314,17 @@ export class McpSession extends ServiceMap.Service<McpSession>()("@browser/McpSe
 
     const closeWithin = (label: string, close: () => Promise<void>) =>
       Effect.tryPromise(close).pipe(
-        Effect.as<string | undefined>(undefined),
+        Effect.as(undefined),
         Effect.timeoutOrElse({
           duration: `${BROWSER_CLOSE_TIMEOUT_MS} millis`,
           onTimeout: () => {
             const warning = `Timed out closing ${label} after ${BROWSER_CLOSE_TIMEOUT_MS}ms; it may still be running.`;
-            return Effect.logWarning(warning).pipe(Effect.as<string | undefined>(warning));
+            return Effect.logWarning(warning).pipe(Effect.as(warning));
           },
         }),
         Effect.catchCause((cause) => {
           const warning = `Failed to close ${label}; it may still be running.`;
-          return Effect.logWarning(warning, { cause }).pipe(Effect.as<string | undefined>(warning));
+          return Effect.logWarning(warning, { cause }).pipe(Effect.as(warning));
         }),
       );
 
@@ -333,16 +333,20 @@ export class McpSession extends ServiceMap.Service<McpSession>()("@browser/McpSe
     ) {
       const closeWarnings: string[] = [];
       const collectWarning = (warning: string | undefined) => {
-        if (warning) closeWarnings.push(warning);
+        if (warning) {
+          closeWarnings.push(warning);
+        }
       };
 
       const closeConnections = Effect.gen(function* () {
         if (activeSession.isExternalBrowser) {
-          collectWarning(yield* closeWithin("browser page", () => activeSession.page.close()));
+          const warning = yield* closeWithin("browser page", () => activeSession.page.close());
+          collectWarning(warning);
         }
-        collectWarning(
-          yield* closeWithin("browser connection", () => activeSession.browser.close()),
+        const warning = yield* closeWithin("browser connection", () =>
+          activeSession.browser.close(),
         );
+        collectWarning(warning);
       });
 
       yield* Effect.gen(function* () {

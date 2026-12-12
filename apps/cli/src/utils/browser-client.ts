@@ -4,15 +4,13 @@ import { once } from "node:events";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { CLI_SESSION_FILE, TMP_ARTIFACT_OUTPUT_DIRECTORY } from "@expect/browser/mcp";
+import { DAEMON_HOST, DAEMON_HEALTH_TIMEOUT_MS, DAEMON_TOOL_TIMEOUT_MS } from "../constants";
 
 const DAEMON_POLL_INTERVAL_MS = 100;
 const DAEMON_STARTUP_TIMEOUT_MS = 15_000;
-const DAEMON_HEALTH_TIMEOUT_MS = 1_000;
-const DAEMON_TOOL_TIMEOUT_MS = 120_000;
-const DAEMON_HOST = "127.0.0.1";
 const DAEMON_STARTUP_LOCK_FILE = `${CLI_SESSION_FILE}.startup.lock`;
 const DAEMON_STARTUP_LOCK_FILE_MODE = 0o600;
-const DAEMON_LOCK_STALE_MS = DAEMON_STARTUP_TIMEOUT_MS;
+const DAEMON_LOCK_STALE_MS = DAEMON_STARTUP_TIMEOUT_MS * 2 + DAEMON_HEALTH_TIMEOUT_MS;
 
 interface SessionInfo {
   readonly pid: number;
@@ -325,6 +323,9 @@ const startDaemon = async (): Promise<SessionInfo> => {
     }
     const unresponsive = getLiveSession();
     if (unresponsive) {
+      console.error(
+        `Replacing unresponsive daemon pid ${unresponsive.pid}; it may still be running (kill ${unresponsive.pid}).`,
+      );
       removeSessionFileOwnedBy(unresponsive.pid);
     }
     return await spawnDaemon();
@@ -361,7 +362,10 @@ export const callTool = async (
 ): Promise<ToolResult> => {
   const session = await ensureDaemon();
   const abortController = new AbortController();
-  const timer = setTimeout(() => abortController.abort(), DAEMON_TOOL_TIMEOUT_MS);
+  const timer =
+    toolName === "playwright"
+      ? undefined
+      : setTimeout(() => abortController.abort(), DAEMON_TOOL_TIMEOUT_MS);
   let response: Response;
   let responseBody: string;
   try {
