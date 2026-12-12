@@ -5,7 +5,7 @@ import { McpSession } from "./mcp-session";
 import { McpRuntime } from "./runtime";
 import { registerProcessCleanup } from "./process-cleanup";
 import { createBrowserMcpServer } from "./server";
-import { CLI_SESSION_FILE, MAX_DAEMON_REQUEST_BODY_BYTES } from "./constants";
+import { CLI_SESSION_FILE, DAEMON_HOST, MAX_DAEMON_REQUEST_BODY_BYTES } from "./constants";
 
 const { tools } = createBrowserMcpServer(McpRuntime);
 
@@ -110,7 +110,7 @@ registerProcessCleanup({
   onShutdown: () => McpRuntime.runPromise(closeSession).finally(removeSessionFile),
 });
 
-httpServer.listen(0, "127.0.0.1", () => {
+httpServer.listen(0, DAEMON_HOST, () => {
   const address = httpServer.address();
   if (typeof address === "object" && address) {
     fs.writeFileSync(CLI_SESSION_FILE, JSON.stringify({ pid: process.pid, port: address.port }));

@@ -10,6 +10,7 @@ import {
   Option,
   Queue,
   Ref,
+  Semaphore,
   ServiceMap,
 } from "effect";
 import type { Cookie } from "@expect/cookies";
@@ -179,6 +180,7 @@ export class McpSession extends ServiceMap.Service<McpSession>()("@browser/McpSe
       undefined,
     );
     const invalidationQueue = yield* Queue.unbounded<BrowserSessionData>();
+    const lifecycleSemaphore = yield* Semaphore.make(1);
     const invalidatedCloseResultRef = yield* Ref.make<CloseResult | undefined>(undefined);
     const invalidationsDone = Latch.makeUnsafe(true);
     let pendingInvalidations = 0;
@@ -504,7 +506,7 @@ export class McpSession extends ServiceMap.Service<McpSession>()("@browser/McpSe
     const sessionUnavailable = (sessionData: BrowserSessionData) =>
       sessionData.page.isClosed() || !sessionData.browser.isConnected();
 
-    const open = Effect.fn("McpSession.open")(function* (
+    const openExclusive = Effect.fn("McpSession.open")(function* (
       rawUrl: string,
       options: OpenOptions = {},
     ) {
@@ -512,7 +514,7 @@ export class McpSession extends ServiceMap.Service<McpSession>()("@browser/McpSe
       yield* Effect.annotateCurrentSpan({ url });
       yield* invalidationsDone.await;
       const currentSession = yield* Ref.get(sessionRef);
-      if (currentSession && sessionUnavailable(currentSession)) {
+      if (currentSession) {
         yield* trackInvalidation(currentSession);
       }
       const cookiesOption = yield* resolveCookies(options.cookies);
@@ -756,6 +758,9 @@ export class McpSession extends ServiceMap.Service<McpSession>()("@browser/McpSe
       );
     });
 
+    const open = (rawUrl: string, options: OpenOptions = {}) =>
+      openExclusive(rawUrl, options).pipe(lifecycleSemaphore.withPermits(1));
+
     const snapshot = Effect.fn("McpSession.snapshot")(function* (
       page: Page,
       options?: SnapshotOptions,
@@ -777,8 +782,7 @@ export class McpSession extends ServiceMap.Service<McpSession>()("@browser/McpSe
       sessionData.lastSnapshot = snapshotResult;
     });
 
-    const close = Effect.fn("McpSession.close")(function* () {
-      yield* stopPreExtractCookies;
+    const closeExclusive = Effect.fn("McpSession.close")(function* () {
       yield* invalidationsDone.await;
       const activeSession = yield* Ref.getAndSet(sessionRef, undefined);
       if (!activeSession) {
@@ -790,6 +794,12 @@ export class McpSession extends ServiceMap.Service<McpSession>()("@browser/McpSe
       yield* invalidationsDone.await;
       return result;
     });
+
+    const close = () =>
+      Effect.gen(function* () {
+        yield* stopPreExtractCookies;
+        return yield* closeExclusive().pipe(lifecycleSemaphore.withPermits(1));
+      });
 
     return {
       open,

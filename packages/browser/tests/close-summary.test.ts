@@ -25,7 +25,7 @@ describe("formatCloseSummary", () => {
       tmpVideoPath: undefined,
       screenshotPaths: [],
       closeWarnings: [
-        "Timed out closing browser connection after 10000ms; the browser may still be running.",
+        "Timed out closing browser connection after 10000ms; it may still be running.",
       ],
     });
 

@@ -9,7 +9,11 @@ import {
   type ToolResult,
 } from "../src/utils/browser-client";
 import { CLI_SESSION_FILE, TMP_ARTIFACT_OUTPUT_DIRECTORY } from "@expect/browser/mcp";
-import { DAEMON_HEALTH_TIMEOUT_MS, DAEMON_TOOL_TIMEOUT_MS } from "../src/constants";
+import {
+  DAEMON_HEALTH_TIMEOUT_MS,
+  DAEMON_PLAYWRIGHT_TIMEOUT_MS,
+  DAEMON_TOOL_TIMEOUT_MS,
+} from "../src/constants";
 
 const DAEMON_STARTUP_LOCK_FILE = `${CLI_SESSION_FILE}.startup.lock`;
 const DAEMON_STARTUP_TIMEOUT_MS = 15_000;
@@ -19,6 +23,7 @@ const mockFileMtimes = new Map<string, number>();
 const aliveProcesses = new Set<number>();
 const mockMkdirSync = vi.fn();
 const mockSpawn = vi.fn();
+const mockExecFileSync = vi.fn();
 const mockReadFileSync = vi.fn((filePath: unknown) => {
   const contents = mockFiles.get(String(filePath));
   if (contents === undefined) {
@@ -100,6 +105,7 @@ vi.mock("node:fs", async (importOriginal) => {
 
 vi.mock("node:child_process", () => ({
   spawn: (...args: unknown[]) => mockSpawn(...args),
+  execFileSync: (...args: unknown[]) => mockExecFileSync(...args),
 }));
 
 class FakeChildProcess extends EventEmitter {
@@ -161,6 +167,8 @@ beforeEach(() => {
   aliveProcesses.clear();
   vi.clearAllMocks();
   mockSpawn.mockReset();
+  mockExecFileSync.mockReset();
+  mockExecFileSync.mockReturnValue("node /repo/apps/cli/dist/browser-daemon.js");
   vi.spyOn(console, "error").mockImplementation(() => {});
   vi.spyOn(process, "kill").mockImplementation((pid: number, signal?: string | number) => {
     if (signal === 0 && !aliveProcesses.has(pid)) {
@@ -366,8 +374,7 @@ describe("browser-client", () => {
   });
 
   describe("daemon health", () => {
-    it("replaces a live pid whose HTTP daemon never answers the health check", async () => {
-      vi.useFakeTimers();
+    it("replaces a live pid whose daemon refuses health connections", async () => {
       aliveProcesses.add(5_001);
       writeSession(5_001, 3_501);
       const replacement = new FakeChildProcess(5_002);
@@ -375,27 +382,51 @@ describe("browser-client", () => {
         writeSession(replacement.pid, 3_502);
         return replacement.asChildProcess();
       });
-      mockFetch.mockImplementation((input: unknown, init?: RequestInit) => {
+      mockFetch.mockImplementation((input: unknown) => {
         if (getRequestPort(input) === "3501") {
-          return hangUntilAborted(init);
+          return Promise.reject(new TypeError("fetch failed"));
         }
         return Promise.resolve(healthyResponse(replacement.pid));
       });
 
       const startup = ensureDaemon();
-      await vi.advanceTimersByTimeAsync(DAEMON_HEALTH_TIMEOUT_MS * 2);
 
       expect(await startup).toEqual({ pid: replacement.pid, port: 3_502 });
       expect(mockSpawn).toHaveBeenCalledOnce();
       expect(replacement.kill).not.toHaveBeenCalled();
-      expect(process.kill).not.toHaveBeenCalledWith(5_001, "SIGTERM");
+      expect(process.kill).toHaveBeenCalledWith(5_001, "SIGTERM");
       expect(process.kill).not.toHaveBeenCalledWith(5_001, "SIGKILL");
       expect(console.error).toHaveBeenCalledWith(
-        "Replacing unresponsive daemon pid 5001; it may still be running (kill 5001).",
+        "Replacing unresponsive daemon pid 5001; sent SIGTERM.",
       );
     });
 
-    it("replaces a daemon whose health response sends headers but never finishes the body", async () => {
+    it("does not kill an unresponsive process with a different command", async () => {
+      aliveProcesses.add(5_003);
+      writeSession(5_003, 3_503);
+      mockExecFileSync.mockReturnValue("node /repo/unrelated.js");
+      const replacement = new FakeChildProcess(5_004);
+      mockSpawn.mockImplementation(() => {
+        writeSession(replacement.pid, 3_504);
+        return replacement.asChildProcess();
+      });
+      mockFetch.mockImplementation((input: unknown) => {
+        if (getRequestPort(input) === "3503") {
+          return Promise.reject(new TypeError("fetch failed"));
+        }
+        return Promise.resolve(healthyResponse(replacement.pid));
+      });
+
+      const startup = ensureDaemon();
+
+      expect(await startup).toEqual({ pid: replacement.pid, port: 3_504 });
+      expect(process.kill).not.toHaveBeenCalledWith(5_003, "SIGTERM");
+      expect(console.error).toHaveBeenCalledWith(
+        "Replacing unresponsive daemon pid 5003; it may still be running (kill 5003).",
+      );
+    });
+
+    it("does not replace a daemon whose health response body stalls", async () => {
       vi.useFakeTimers();
       aliveProcesses.add(5_031);
       writeSession(5_031, 3_531);
@@ -412,10 +443,12 @@ describe("browser-client", () => {
       });
 
       const startup = ensureDaemon();
-      await vi.advanceTimersByTimeAsync(DAEMON_HEALTH_TIMEOUT_MS * 2);
+      const rejection = expect(startup).rejects.toThrow("busy or unresponsive");
+      await vi.advanceTimersByTimeAsync(DAEMON_HEALTH_TIMEOUT_MS);
 
-      expect(await startup).toEqual({ pid: replacement.pid, port: 3_532 });
-      expect(mockSpawn).toHaveBeenCalledOnce();
+      await rejection;
+      expect(mockSpawn).not.toHaveBeenCalled();
+      expect(process.kill).not.toHaveBeenCalledWith(5_031, "SIGTERM");
     });
 
     it("cancels the body of a non-ok health response and replaces the daemon", async () => {
@@ -461,6 +494,7 @@ describe("browser-client", () => {
 
       expect(await ensureDaemon()).toEqual({ pid: replacement.pid, port: 3_522 });
       expect(mockSpawn).toHaveBeenCalledOnce();
+      expect(process.kill).not.toHaveBeenCalledWith(5_021, "SIGTERM");
     });
   });
 
@@ -542,6 +576,34 @@ describe("browser-client", () => {
       );
       toolResponse.resolve(Response.json({ content: [] }));
       await expect(running).resolves.toEqual({ content: [] });
+    });
+
+    it("bounds playwright scripts at the extended timeout", async () => {
+      vi.useFakeTimers();
+      aliveProcesses.add(6_051);
+      writeSession(6_051, 3_651);
+      mockFetch.mockImplementation((input: unknown, init?: RequestInit) => {
+        if (String(input).endsWith("/health")) {
+          return Promise.resolve(healthyResponse(6_051));
+        }
+        return hangUntilAborted(init);
+      });
+
+      let settled: string | undefined;
+      void callTool("playwright", { code: "return undefined" }).then(
+        () => {
+          settled = "resolved";
+        },
+        (error: Error) => {
+          settled = error.message;
+        },
+      );
+      await vi.advanceTimersByTimeAsync(1);
+      await vi.advanceTimersByTimeAsync(DAEMON_PLAYWRIGHT_TIMEOUT_MS);
+
+      expect(settled).toContain(
+        `Tool playwright timed out after ${DAEMON_PLAYWRIGHT_TIMEOUT_MS / 1000}s`,
+      );
     });
 
     it("keeps the daemon error body for a non-ok tool response", async () => {

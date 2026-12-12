@@ -77,19 +77,16 @@ describe("MCP tool abort propagation", () => {
     await runtime.dispose();
   });
 
-  it("lets a new open finish session creation after the client aborts", async () => {
+  it("interrupts a new open after the client aborts", async () => {
     const openStarted = Promise.withResolvers<void>();
-    const openFinished = Promise.withResolvers<void>();
-    const openInterrupted = vi.fn();
+    const openInterrupted = Promise.withResolvers<void>();
     const session = {
       hasSession: () => false,
       open: () =>
-        Effect.gen(function* () {
-          openStarted.resolve();
-          yield* Effect.sleep("5 millis");
-          openFinished.resolve();
-          return { isExternalBrowser: false, injectedCookieCount: 0 };
-        }).pipe(Effect.onInterrupt(() => Effect.sync(openInterrupted))),
+        Effect.sync(() => openStarted.resolve()).pipe(
+          Effect.flatMap(() => Effect.never),
+          Effect.onInterrupt(() => Effect.sync(() => openInterrupted.resolve())),
+        ),
     };
     const runtime = makeRuntime(session as typeof McpSession.Service);
     const { tools } = createBrowserMcpServer(runtime);
@@ -101,10 +98,9 @@ describe("MCP tool abort propagation", () => {
       .catch(() => undefined);
     await openStarted.promise;
     abortController.abort();
+    await openInterrupted.promise;
     await running;
-    await openFinished.promise;
 
-    expect(openInterrupted).not.toHaveBeenCalled();
     await runtime.dispose();
   });
 });

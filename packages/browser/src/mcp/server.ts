@@ -255,15 +255,13 @@ export const createBrowserMcpServer = <E>(
             return textResult(`Navigated to ${url}`);
           }
 
-          const result = yield* session
-            .open(url, {
-              headed,
-              cookies,
-              waitUntil,
-              cdpUrl: Option.fromNullishOr(cdp),
-              browserType,
-            })
-            .pipe(Effect.uninterruptible);
+          const result = yield* session.open(url, {
+            headed,
+            cookies,
+            waitUntil,
+            cdpUrl: Option.fromNullishOr(cdp),
+            browserType,
+          });
           const engineSuffix = browserType && browserType !== "chromium" ? ` [${browserType}]` : "";
           const cdpSuffix = cdp ? ` (connected via CDP: ${cdp})` : "";
           const chromeSuffix = result.isExternalBrowser ? " (live Chrome)" : "";

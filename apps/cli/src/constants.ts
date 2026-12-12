@@ -24,9 +24,9 @@ export const GIT_REMOTE_TIMEOUT_MS = 5_000;
 export const GIT_STATE_TIMEOUT_MS = 10_000;
 export const TEST_COVERAGE_TIMEOUT_MS = 15_000;
 
-export const DAEMON_HOST = "127.0.0.1";
 export const DAEMON_TOOL_TIMEOUT_MS = 180_000;
-export const DAEMON_HEALTH_TIMEOUT_MS = 3000;
+export const DAEMON_HEALTH_TIMEOUT_MS = 3_000;
+export const DAEMON_PLAYWRIGHT_TIMEOUT_MS = 30 * 60 * 1000;
 
 export const GH_CLI_DETECT_TIMEOUT_MS = 5_000;
 export const GH_SECRET_SET_TIMEOUT_MS = 30_000;
