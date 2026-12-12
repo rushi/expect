@@ -8,6 +8,7 @@ export const EXPECT_PROFILE_ENV_NAME = "EXPECT_PROFILE";
 export const DUPLICATE_REQUEST_WINDOW_MS = 500;
 export const TMP_ARTIFACT_OUTPUT_DIRECTORY = "/tmp/expect-artifacts";
 export const CLI_SESSION_FILE = "/tmp/expect-cli-session.json";
+export const DAEMON_HOST = "127.0.0.1";
 export const MAX_DAEMON_REQUEST_BODY_BYTES = 1024 * 1024;
 export const PROCESS_CLEANUP_TIMEOUT_MS = 30_000;
 export const MAX_STRINGIFY_LENGTH = 10_000;

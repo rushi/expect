@@ -3,13 +3,20 @@ import * as crypto from "node:crypto";
 import { once } from "node:events";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { CLI_SESSION_FILE, TMP_ARTIFACT_OUTPUT_DIRECTORY } from "@expect/browser/mcp";
+import { CLI_SESSION_FILE, DAEMON_HOST, TMP_ARTIFACT_OUTPUT_DIRECTORY } from "@expect/browser/mcp";
+import {
+  DAEMON_HEALTH_TIMEOUT_MS,
+  DAEMON_PLAYWRIGHT_TIMEOUT_MS,
+  DAEMON_TOOL_TIMEOUT_MS,
+} from "../constants";
 
 const DAEMON_POLL_INTERVAL_MS = 100;
 const DAEMON_STARTUP_TIMEOUT_MS = 15_000;
 const DAEMON_STARTUP_LOCK_FILE = `${CLI_SESSION_FILE}.startup.lock`;
 const DAEMON_STARTUP_LOCK_FILE_MODE = 0o600;
-const DAEMON_LOCK_STALE_MS = DAEMON_STARTUP_TIMEOUT_MS;
+const DAEMON_LOCK_STALE_MARGIN_MS = DAEMON_STARTUP_TIMEOUT_MS;
+const DAEMON_LOCK_STALE_MS =
+  DAEMON_HEALTH_TIMEOUT_MS + DAEMON_STARTUP_TIMEOUT_MS + DAEMON_LOCK_STALE_MARGIN_MS;
 
 interface SessionInfo {
   readonly pid: number;
@@ -75,6 +82,66 @@ const getLiveSession = (): SessionInfo | undefined => {
 };
 
 export const isDaemonRunning = (): boolean => Boolean(getLiveSession());
+
+const fetchJsonWithTimeout = async (url: string, timeoutMs: number): Promise<unknown> => {
+  const abortController = new AbortController();
+  const timer = setTimeout(() => abortController.abort(), timeoutMs);
+  try {
+    const response = await fetch(url, { method: "GET", signal: abortController.signal });
+    if (!response.ok) {
+      await response.body?.cancel();
+      return undefined;
+    }
+    return await response.json();
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+type DaemonHealth = "healthy" | "invalid" | "unresponsive" | "busy";
+
+const getDaemonHealth = async (session: SessionInfo): Promise<DaemonHealth> => {
+  try {
+    const body = await fetchJsonWithTimeout(
+      `http://${DAEMON_HOST}:${session.port}/health`,
+      DAEMON_HEALTH_TIMEOUT_MS,
+    );
+    const healthy =
+      typeof body === "object" &&
+      body !== null &&
+      "ok" in body &&
+      "pid" in body &&
+      body.ok === true &&
+      body.pid === session.pid;
+    return healthy ? "healthy" : "invalid";
+  } catch (error) {
+    return error instanceof Error && error.name === "AbortError" ? "busy" : "unresponsive";
+  }
+};
+
+const getHealthySession = async (): Promise<SessionInfo | undefined> => {
+  const session = getLiveSession();
+  if (!session) {
+    return undefined;
+  }
+  return (await getDaemonHealth(session)) === "healthy" ? session : undefined;
+};
+
+const terminateDaemonProcess = (pid: number): boolean => {
+  try {
+    const command = childProcess.execFileSync("ps", ["-p", String(pid), "-o", "command="], {
+      encoding: "utf8",
+    });
+    const isDaemon = command.includes("browser-daemon") || command.includes("start-http");
+    if (!isDaemon) {
+      return false;
+    }
+    process.kill(pid, "SIGTERM");
+    return true;
+  } catch {
+    return false;
+  }
+};
 
 const readStartupLockSnapshot = (): string | undefined => {
   try {
@@ -175,6 +242,7 @@ const waitForChildSession = (child: childProcess.ChildProcess): Promise<SessionI
   new Promise((resolve, reject) => {
     const deadline = Date.now() + DAEMON_STARTUP_TIMEOUT_MS;
     let timer: NodeJS.Timeout | undefined;
+    let settled = false;
 
     const cleanup = () => {
       clearTimeout(timer);
@@ -182,21 +250,28 @@ const waitForChildSession = (child: childProcess.ChildProcess): Promise<SessionI
       child.removeListener("exit", onExit);
     };
     const onError = (error: Error) => {
+      settled = true;
       cleanup();
       reject(error);
     };
     const onExit = () => {
+      settled = true;
       cleanup();
       reject(new Error("Daemon exited before writing its session"));
     };
-    const poll = () => {
-      const session = getLiveSession();
+    const poll = async () => {
+      const session = await getHealthySession();
+      if (settled) {
+        return;
+      }
       if (session) {
+        settled = true;
         cleanup();
         resolve(session);
         return;
       }
       if (Date.now() >= deadline) {
+        settled = true;
         cleanup();
         reject(new Error("Daemon failed to start within timeout"));
         return;
@@ -206,7 +281,7 @@ const waitForChildSession = (child: childProcess.ChildProcess): Promise<SessionI
 
     child.once("error", onError);
     child.once("exit", onExit);
-    poll();
+    void poll();
   });
 
 const terminateAndReap = async (child: childProcess.ChildProcess): Promise<void> => {
@@ -260,15 +335,35 @@ const spawnDaemon = async (): Promise<SessionInfo> => {
 
 const startDaemon = async (): Promise<SessionInfo> => {
   const existing = getLiveSession();
-  if (existing) {
+  const existingHealth = existing ? await getDaemonHealth(existing) : undefined;
+  if (existing && existingHealth === "healthy") {
     return existing;
+  }
+  if (existing && existingHealth === "busy") {
+    throw new Error(
+      `Daemon pid ${existing.pid} is busy or unresponsive; retry after the active tool finishes, or kill ${existing.pid}.`,
+    );
   }
 
   const startupLock = await acquireStartupLock();
   try {
     const selected = getLiveSession();
-    if (selected) {
+    const health = selected ? await getDaemonHealth(selected) : undefined;
+    if (selected && health === "healthy") {
       return selected;
+    }
+    if (selected && health === "busy") {
+      throw new Error(
+        `Daemon pid ${selected.pid} is busy or unresponsive; retry after the active tool finishes, or kill ${selected.pid}.`,
+      );
+    }
+    if (selected) {
+      const terminated = health === "unresponsive" && terminateDaemonProcess(selected.pid);
+      const cleanup = terminated
+        ? "sent SIGTERM"
+        : `it may still be running (kill ${selected.pid})`;
+      console.error(`Replacing unresponsive daemon pid ${selected.pid}; ${cleanup}.`);
+      removeSessionFileOwnedBy(selected.pid);
     }
     return await spawnDaemon();
   } finally {
@@ -296,21 +391,41 @@ export const stripUndefined = (args: Record<string, unknown>): Record<string, un
   return cleaned;
 };
 
+const DAEMON_RECOVERY_HINT = 'Run "expect close", or stop the daemon process, then retry.';
+
 export const callTool = async (
   toolName: string,
   args: Record<string, unknown> = {},
 ): Promise<ToolResult> => {
   const session = await ensureDaemon();
-  const response = await fetch(`http://localhost:${session.port}/${toolName}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(stripUndefined(args)),
-  });
-  if (!response.ok) {
-    const errorBody = await response.text();
-    throw new Error(`Tool ${toolName} failed (${response.status}): ${errorBody}`);
+  const toolTimeoutMs =
+    toolName === "playwright" ? DAEMON_PLAYWRIGHT_TIMEOUT_MS : DAEMON_TOOL_TIMEOUT_MS;
+  const abortController = new AbortController();
+  const timer = setTimeout(() => abortController.abort(), toolTimeoutMs);
+  let response: Response;
+  let responseBody: string;
+  try {
+    response = await fetch(`http://${DAEMON_HOST}:${session.port}/${toolName}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(stripUndefined(args)),
+      signal: abortController.signal,
+    });
+    responseBody = await response.text();
+  } catch (error) {
+    const reason = abortController.signal.aborted
+      ? `timed out after ${toolTimeoutMs / 1000}s`
+      : `could not reach the browser daemon (${error instanceof Error ? error.message : String(error)})`;
+    throw new Error(
+      `Tool ${toolName} ${reason}. Daemon pid ${session.pid}. ${DAEMON_RECOVERY_HINT}`,
+    );
+  } finally {
+    clearTimeout(timer);
   }
-  return response.json();
+  if (!response.ok) {
+    throw new Error(`Tool ${toolName} failed (${response.status}): ${responseBody}`);
+  }
+  return JSON.parse(responseBody);
 };
 
 export const killDaemon = (): boolean => {

@@ -8,7 +8,7 @@ import { FileSystem } from "effect/FileSystem";
 import { evaluateRuntime } from "../utils/evaluate-runtime";
 import { runAccessibilityAudit } from "../accessibility";
 import { formatPerformanceTrace } from "../performance-trace";
-import { McpSession } from "./mcp-session";
+import { McpSession, type CloseResult } from "./mcp-session";
 import { OverlayController } from "./overlay-controller";
 import {
   DUPLICATE_REQUEST_WINDOW_MS,
@@ -20,6 +20,20 @@ import {
 const textResult = (text: string) => ({
   content: [{ type: "text" as const, text }],
 });
+
+export const formatCloseSummary = (result: CloseResult) => {
+  const { tmpVideoPath, videoPath, screenshotPaths, closeWarnings } = result;
+  const isClean = closeWarnings.length === 0;
+  const lines = [isClean ? "Browser closed." : "Browser close incomplete.", ...closeWarnings];
+  const recordedVideoPath = tmpVideoPath ?? videoPath;
+  if (recordedVideoPath) {
+    lines.push(`Playwright video: ${recordedVideoPath}`);
+  }
+  for (const screenshotPath of screenshotPaths) {
+    lines.push(`Screenshot: ${screenshotPath}`);
+  }
+  return lines.join("\n");
+};
 
 const NON_SERIALIZABLE_CONSTRUCTORS = new Set([
   "Locator",
@@ -187,9 +201,10 @@ const buildExpectGuide = (): string =>
 export const createBrowserMcpServer = <E>(
   runtime: ManagedRuntime.ManagedRuntime<McpSession | OverlayController | FileSystem, E>,
 ) => {
-  const runMcp = <A>(
-    effect: Effect.Effect<A, unknown, McpSession | OverlayController | FileSystem>,
-  ) => runtime.runPromise(effect);
+  const runMcp =
+    (signal?: AbortSignal) =>
+    <A>(effect: Effect.Effect<A, unknown, McpSession | OverlayController | FileSystem>) =>
+      runtime.runPromise(effect, { signal });
 
   const server = new McpServer({
     name: "expect",
@@ -227,8 +242,8 @@ export const createBrowserMcpServer = <E>(
           ),
       },
     },
-    ({ url, headed, cookies, waitUntil, cdp, browser: browserType }) =>
-      runMcp(
+    ({ url, headed, cookies, waitUntil, cdp, browser: browserType }, { signal }) =>
+      runMcp(signal)(
         Effect.gen(function* () {
           const session = yield* McpSession;
           const overlay = yield* OverlayController;
@@ -283,7 +298,7 @@ export const createBrowserMcpServer = <E>(
       },
     },
     ({ code, description, snapshotAfter }) =>
-      runMcp(
+      runMcp()(
         Effect.gen(function* () {
           const session = yield* McpSession;
           const overlay = yield* OverlayController;
@@ -377,8 +392,8 @@ export const createBrowserMcpServer = <E>(
           ),
       },
     },
-    ({ mode, fullPage }) =>
-      runMcp(
+    ({ mode, fullPage }, { signal }) =>
+      runMcp(signal)(
         Effect.gen(function* () {
           const session = yield* McpSession;
           const overlay = yield* OverlayController;
@@ -443,8 +458,8 @@ export const createBrowserMcpServer = <E>(
         clear: z.boolean().optional().describe("Clear the collected messages after reading"),
       },
     },
-    ({ type, clear }) =>
-      runMcp(
+    ({ type, clear }, { signal }) =>
+      runMcp(signal)(
         Effect.gen(function* () {
           const session = yield* McpSession;
           const overlay = yield* OverlayController;
@@ -485,8 +500,8 @@ export const createBrowserMcpServer = <E>(
         clear: z.boolean().optional().describe("Clear the collected requests after reading"),
       },
     },
-    ({ method, url, resourceType, clear }) =>
-      runMcp(
+    ({ method, url, resourceType, clear }, { signal }) =>
+      runMcp(signal)(
         Effect.gen(function* () {
           const session = yield* McpSession;
           const overlay = yield* OverlayController;
@@ -565,8 +580,8 @@ export const createBrowserMcpServer = <E>(
       annotations: { readOnlyHint: true },
       inputSchema: {},
     },
-    () =>
-      runMcp(
+    (_args, { signal }) =>
+      runMcp(signal)(
         Effect.gen(function* () {
           const session = yield* McpSession;
           const overlay = yield* OverlayController;
@@ -645,8 +660,8 @@ export const createBrowserMcpServer = <E>(
           ),
       },
     },
-    ({ selector, tags }) =>
-      runMcp(
+    ({ selector, tags }, { signal }) =>
+      runMcp(signal)(
         Effect.gen(function* () {
           const session = yield* McpSession;
           const overlay = yield* OverlayController;
@@ -669,8 +684,8 @@ export const createBrowserMcpServer = <E>(
       annotations: { destructiveHint: true },
       inputSchema: {},
     },
-    () =>
-      runMcp(
+    (_args, { signal }) =>
+      runMcp(signal)(
         Effect.gen(function* () {
           const session = yield* McpSession;
           const overlay = yield* OverlayController;
@@ -688,16 +703,7 @@ export const createBrowserMcpServer = <E>(
               }),
             ),
           );
-          const lines = ["Browser closed."];
-          if (result.tmpVideoPath) {
-            lines.push(`Playwright video: ${result.tmpVideoPath}`);
-          } else if (result.videoPath) {
-            lines.push(`Playwright video: ${result.videoPath}`);
-          }
-          for (const screenshotPath of result.screenshotPaths) {
-            lines.push(`Screenshot: ${screenshotPath}`);
-          }
-          return textResult(lines.join("\n"));
+          return textResult(formatCloseSummary(result));
         }).pipe(Effect.withSpan(`mcp.tool.close`)),
       ),
   );

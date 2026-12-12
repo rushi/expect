@@ -200,15 +200,26 @@ export class Browser extends ServiceMap.Service<Browser>()("@browser/Browser", {
               }),
             )
           : yield* Effect.tryPromise({
-              try: () =>
-                browserType.launch({
+              try: (signal) => {
+                const launching = browserType.launch({
                   headless: !options.headed,
                   executablePath: options.executablePath,
                   args: engine === "chromium" && !options.headed ? HEADLESS_CHROMIUM_ARGS : [],
-                }),
+                });
+                signal.addEventListener(
+                  "abort",
+                  () => {
+                    void launching.then((browser) => browser.close()).catch(() => undefined);
+                  },
+                  { once: true },
+                );
+                return launching;
+              },
               catch: toBrowserLaunchError,
             });
 
+      const isCdpConnected = Option.isSome(cdpUrl);
+      let createdPage: Page | undefined;
       const setupPage = Effect.gen(function* () {
         const defaultBrowserContext =
           options.cookies === true
@@ -234,7 +245,6 @@ export class Browser extends ServiceMap.Service<Browser>()("@browser/Browser", {
           };
         }
 
-        const isCdpConnected = Option.isSome(cdpUrl);
         const existingContexts = isCdpConnected ? browser.contexts() : [];
         const context =
           existingContexts.length > 0
@@ -280,6 +290,7 @@ export class Browser extends ServiceMap.Service<Browser>()("@browser/Browser", {
           try: () => context.newPage(),
           catch: toBrowserLaunchError,
         });
+        createdPage = page;
 
         if (url) {
           yield* Effect.tryPromise({
@@ -306,16 +317,33 @@ export class Browser extends ServiceMap.Service<Browser>()("@browser/Browser", {
           if (Exit.isSuccess(exit)) {
             return Effect.void;
           }
-          return Effect.tryPromise(() => browser.close()).pipe(
-            Effect.timeoutOrElse({
-              duration: `${BROWSER_CLOSE_TIMEOUT_MS} millis`,
-              onTimeout: () =>
-                Effect.logWarning("Timed out disconnecting browser after page setup failed"),
-            }),
-            Effect.catchCause((cause) =>
-              Effect.logWarning("Failed to disconnect browser after page setup failed", { cause }),
-            ),
-          );
+          return Effect.gen(function* () {
+            const pageToClose = createdPage;
+            if (isCdpConnected && pageToClose) {
+              yield* Effect.tryPromise(() => pageToClose.close()).pipe(
+                Effect.timeoutOrElse({
+                  duration: `${BROWSER_CLOSE_TIMEOUT_MS} millis`,
+                  onTimeout: () =>
+                    Effect.logWarning("Timed out closing new CDP page after setup failed"),
+                }),
+                Effect.catchCause((cause) =>
+                  Effect.logWarning("Failed to close new CDP page after setup failed", { cause }),
+                ),
+              );
+            }
+            yield* Effect.tryPromise(() => browser.close()).pipe(
+              Effect.timeoutOrElse({
+                duration: `${BROWSER_CLOSE_TIMEOUT_MS} millis`,
+                onTimeout: () =>
+                  Effect.logWarning("Timed out disconnecting browser after page setup failed"),
+              }),
+              Effect.catchCause((cause) =>
+                Effect.logWarning("Failed to disconnect browser after page setup failed", {
+                  cause,
+                }),
+              ),
+            );
+          });
         }),
       );
     });

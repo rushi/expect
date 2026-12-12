@@ -10,6 +10,7 @@ import {
   Option,
   Queue,
   Ref,
+  Semaphore,
   ServiceMap,
 } from "effect";
 import type { Cookie } from "@expect/cookies";
@@ -88,6 +89,7 @@ export interface CloseResult {
   readonly videoPath: string | undefined;
   readonly tmpVideoPath: string | undefined;
   readonly screenshotPaths: readonly string[];
+  readonly closeWarnings: readonly string[];
 }
 
 interface BrowserOpenAnalyticsProperties {
@@ -178,6 +180,7 @@ export class McpSession extends ServiceMap.Service<McpSession>()("@browser/McpSe
       undefined,
     );
     const invalidationQueue = yield* Queue.unbounded<BrowserSessionData>();
+    const lifecycleSemaphore = yield* Semaphore.make(1);
     const invalidatedCloseResultRef = yield* Ref.make<CloseResult | undefined>(undefined);
     const invalidationsDone = Latch.makeUnsafe(true);
     let pendingInvalidations = 0;
@@ -311,40 +314,42 @@ export class McpSession extends ServiceMap.Service<McpSession>()("@browser/McpSe
       }
     });
 
-    const closePage = (page: Page) =>
-      Effect.tryPromise(() => page.close()).pipe(
+    const closeWithin = (label: string, close: () => Promise<void>) =>
+      Effect.tryPromise(close).pipe(
+        Effect.as(undefined),
         Effect.timeoutOrElse({
           duration: `${BROWSER_CLOSE_TIMEOUT_MS} millis`,
-          onTimeout: () =>
-            Effect.logWarning("Timed out closing browser page; the external page may remain open"),
+          onTimeout: () => {
+            const warning = `Timed out closing ${label} after ${BROWSER_CLOSE_TIMEOUT_MS}ms; it may still be running.`;
+            return Effect.logWarning(warning).pipe(Effect.as(warning));
+          },
         }),
-        Effect.catchCause((cause) =>
-          Effect.logWarning("Failed to close browser page; the external page may remain open", {
-            cause,
-          }),
-        ),
-      );
-
-    const closeBrowser = (browser: PlaywrightBrowser) =>
-      Effect.tryPromise(() => browser.close()).pipe(
-        Effect.timeoutOrElse({
-          duration: `${BROWSER_CLOSE_TIMEOUT_MS} millis`,
-          onTimeout: () => Effect.logWarning("Timed out closing browser connection"),
+        Effect.catchCause((cause) => {
+          const warning = `Failed to close ${label}; it may still be running.`;
+          return Effect.logWarning(warning, { cause }).pipe(Effect.as(warning));
         }),
-        Effect.catchCause((cause) =>
-          Effect.logWarning("Failed to close browser connection", { cause }),
-        ),
       );
 
     const disposeSessionResources = Effect.fn("McpSession.disposeSessionResources")(function* (
       activeSession: BrowserSessionData,
     ) {
-      const closeConnections = activeSession.isExternalBrowser
-        ? Effect.gen(function* () {
-            yield* closePage(activeSession.page);
-            yield* closeBrowser(activeSession.browser);
-          })
-        : closeBrowser(activeSession.browser);
+      const closeWarnings: string[] = [];
+      const collectWarning = (warning: string | undefined) => {
+        if (warning) {
+          closeWarnings.push(warning);
+        }
+      };
+
+      const closeConnections = Effect.gen(function* () {
+        if (activeSession.isExternalBrowser) {
+          const warning = yield* closeWithin("browser page", () => activeSession.page.close());
+          collectWarning(warning);
+        }
+        const warning = yield* closeWithin("browser connection", () =>
+          activeSession.browser.close(),
+        );
+        collectWarning(warning);
+      });
 
       yield* Effect.gen(function* () {
         if (!activeSession.page.isClosed()) {
@@ -367,11 +372,19 @@ export class McpSession extends ServiceMap.Service<McpSession>()("@browser/McpSe
         Effect.ensuring(
           activeSession.cleanup.pipe(
             Effect.catchCause((cause) =>
-              Effect.logWarning("Failed to clean up Chrome process", { cause }),
+              Effect.logWarning("Failed to clean up Chrome process", { cause }).pipe(
+                Effect.andThen(
+                  Effect.sync(() =>
+                    collectWarning("Failed to clean up Chrome process; it may still be running."),
+                  ),
+                ),
+              ),
             ),
           ),
         ),
       );
+
+      return closeWarnings;
     });
 
     const disposeSession = Effect.fn("McpSession.disposeSession")(function* (
@@ -379,7 +392,7 @@ export class McpSession extends ServiceMap.Service<McpSession>()("@browser/McpSe
     ) {
       const pageVideo = activeSession.page.video();
       const artifactBaseName = `session-${Date.now()}`;
-      yield* disposeSessionResources(activeSession);
+      const closeWarnings = yield* disposeSessionResources(activeSession);
 
       let videoPath: string | undefined;
       let tmpVideoPath: string | undefined;
@@ -431,6 +444,7 @@ export class McpSession extends ServiceMap.Service<McpSession>()("@browser/McpSe
         videoPath,
         tmpVideoPath,
         screenshotPaths: yield* Ref.get(savedScreenshotPathsRef),
+        closeWarnings,
       } satisfies CloseResult;
     });
 
@@ -492,7 +506,7 @@ export class McpSession extends ServiceMap.Service<McpSession>()("@browser/McpSe
     const sessionUnavailable = (sessionData: BrowserSessionData) =>
       sessionData.page.isClosed() || !sessionData.browser.isConnected();
 
-    const open = Effect.fn("McpSession.open")(function* (
+    const openExclusive = Effect.fn("McpSession.open")(function* (
       rawUrl: string,
       options: OpenOptions = {},
     ) {
@@ -500,7 +514,7 @@ export class McpSession extends ServiceMap.Service<McpSession>()("@browser/McpSe
       yield* Effect.annotateCurrentSpan({ url });
       yield* invalidationsDone.await;
       const currentSession = yield* Ref.get(sessionRef);
-      if (currentSession && sessionUnavailable(currentSession)) {
+      if (currentSession) {
         yield* trackInvalidation(currentSession);
       }
       const cookiesOption = yield* resolveCookies(options.cookies);
@@ -603,6 +617,7 @@ export class McpSession extends ServiceMap.Service<McpSession>()("@browser/McpSe
             Effect.gen(function* () {
               if (!disposalStarted) {
                 disposalStarted = true;
+                beginInvalidation();
                 yield* disposeSession(sessionData).pipe(
                   Effect.catchCause((cause) =>
                     Effect.gen(function* () {
@@ -611,10 +626,14 @@ export class McpSession extends ServiceMap.Service<McpSession>()("@browser/McpSe
                         videoPath: undefined,
                         tmpVideoPath: undefined,
                         screenshotPaths: yield* Ref.get(savedScreenshotPathsRef),
+                        closeWarnings: [
+                          "Failed to dispose browser session; the browser may still be running.",
+                        ],
                       } satisfies CloseResult;
                     }),
                   ),
                   Effect.flatMap((result) => Deferred.succeed(disposalCompleted, result)),
+                  Effect.ensuring(Effect.sync(completeInvalidation)),
                   Effect.forkDetach,
                 );
               }
@@ -739,6 +758,9 @@ export class McpSession extends ServiceMap.Service<McpSession>()("@browser/McpSe
       );
     });
 
+    const open = (rawUrl: string, options: OpenOptions = {}) =>
+      openExclusive(rawUrl, options).pipe(lifecycleSemaphore.withPermits(1));
+
     const snapshot = Effect.fn("McpSession.snapshot")(function* (
       page: Page,
       options?: SnapshotOptions,
@@ -760,8 +782,7 @@ export class McpSession extends ServiceMap.Service<McpSession>()("@browser/McpSe
       sessionData.lastSnapshot = snapshotResult;
     });
 
-    const close = Effect.fn("McpSession.close")(function* () {
-      yield* stopPreExtractCookies;
+    const closeExclusive = Effect.fn("McpSession.close")(function* () {
       yield* invalidationsDone.await;
       const activeSession = yield* Ref.getAndSet(sessionRef, undefined);
       if (!activeSession) {
@@ -773,6 +794,12 @@ export class McpSession extends ServiceMap.Service<McpSession>()("@browser/McpSe
       yield* invalidationsDone.await;
       return result;
     });
+
+    const close = () =>
+      Effect.gen(function* () {
+        yield* stopPreExtractCookies;
+        return yield* closeExclusive().pipe(lifecycleSemaphore.withPermits(1));
+      });
 
     return {
       open,

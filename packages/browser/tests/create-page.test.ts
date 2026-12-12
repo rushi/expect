@@ -72,8 +72,8 @@ vi.mock("playwright", () => ({
   },
 }));
 
-import { Effect, Option } from "effect";
-import { runBrowser } from "../src/browser";
+import { Effect, Fiber, Option } from "effect";
+import { Browser, runBrowser } from "../src/browser";
 
 const heliumProfile = {
   _tag: "ChromiumBrowser" as const,
@@ -211,6 +211,49 @@ describe("Browser.createPage cleanup", () => {
     ]);
     connectOverCdpMock.mockResolvedValue({ contexts: contextsMock, close: closeMock });
     defaultBrowserMock.mockReturnValue(Effect.succeed(Option.none()));
+  });
+
+  it("closes a browser when launch completes after interruption", async () => {
+    const launchGate = Promise.withResolvers<never>();
+    launchMock.mockReturnValue(launchGate.promise);
+    const opening = Effect.runFork(
+      Effect.gen(function* () {
+        const browser = yield* Browser;
+        return yield* browser.createPage(undefined);
+      }).pipe(Effect.provide(Browser.layer)),
+    );
+    await vi.waitFor(() => expect(launchMock).toHaveBeenCalledOnce());
+
+    const interruption = Effect.runPromise(Fiber.interrupt(opening));
+    launchGate.resolve({ newContext: newContextMock, close: closeMock } as never);
+    await interruption;
+
+    expect(closeMock).toHaveBeenCalledOnce();
+  });
+
+  it("closes only the newly created CDP page when setup is interrupted", async () => {
+    const pageClose = vi.fn().mockResolvedValue(undefined);
+    const existingPageClose = vi.fn();
+    newPageMock.mockResolvedValue({ goto: gotoMock, close: pageClose });
+    gotoMock.mockReturnValue(new Promise(() => undefined));
+    pagesMock.mockReturnValue([
+      { evaluate: vi.fn().mockResolvedValue(undefined), close: existingPageClose },
+    ]);
+    const opening = Effect.runFork(
+      Effect.gen(function* () {
+        const browser = yield* Browser;
+        return yield* browser.createPage("https://example.com", {
+          cdpUrl: Option.some("ws://127.0.0.1:9222"),
+        });
+      }).pipe(Effect.provide(Browser.layer)),
+    );
+    await vi.waitFor(() => expect(gotoMock).toHaveBeenCalledOnce());
+
+    await Effect.runPromise(Fiber.interrupt(opening));
+
+    expect(pageClose).toHaveBeenCalledOnce();
+    expect(existingPageClose).not.toHaveBeenCalled();
+    expect(closeMock).toHaveBeenCalledOnce();
   });
 
   it("closes a launched browser when page setup fails", async () => {
