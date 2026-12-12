@@ -44,6 +44,12 @@ const parseArgs = (body: string): Record<string, unknown> => {
 };
 
 const httpServer = http.createServer(async (req, res) => {
+  if (req.method === "GET" && req.url === "/health") {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ok: true, pid: process.pid }));
+    return;
+  }
+
   if (req.method !== "POST") {
     res.writeHead(405, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ error: "Method not allowed" }));
@@ -57,12 +63,17 @@ const httpServer = http.createServer(async (req, res) => {
     return;
   }
 
+  const abortController = new AbortController();
+  res.on("close", () => {
+    if (!res.writableFinished) {
+      abortController.abort();
+    }
+  });
+
   try {
     const body = await readRequestBody(req);
     const args = parseArgs(body);
     const tool = tools[toolName as keyof typeof tools];
-    const abortController = new AbortController();
-    req.on("close", () => abortController.abort());
     // HACK: cast handler to callable — AnyToolHandler includes ToolTaskHandler which tsgo rejects as non-callable, but registerTool always returns a ToolCallback
     const handler = tool.handler as (
       args: Record<string, unknown>,
@@ -72,6 +83,9 @@ const httpServer = http.createServer(async (req, res) => {
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify(result));
   } catch (error) {
+    if (res.destroyed) {
+      return;
+    }
     res.writeHead(500, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ error: error instanceof Error ? error.message : String(error) }));
   }

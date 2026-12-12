@@ -5,7 +5,7 @@ import { Effect, Fiber, Layer } from "effect";
 import { Analytics } from "@expect/shared/observability";
 import { Browser } from "../src/browser";
 import { McpSession } from "../src/mcp/mcp-session";
-import { OVERLAY_TEARDOWN_TIMEOUT_MS } from "../src/constants";
+import { BROWSER_CLOSE_TIMEOUT_MS, OVERLAY_TEARDOWN_TIMEOUT_MS } from "../src/constants";
 
 const evaluateRuntimeMock = vi.hoisted(() => vi.fn());
 vi.mock("../src/utils/evaluate-runtime", async () => {
@@ -504,5 +504,115 @@ describe("McpSession lifecycle cleanup", () => {
     await closing;
 
     expect(harness.browser.close).toHaveBeenCalledOnce();
+  });
+});
+
+describe("McpSession close honesty", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    evaluateRuntimeMock.mockReset();
+    vi.stubEnv("EXPECT_COOKIE_BROWSERS", "");
+    vi.stubEnv("EXPECT_HEADED", "false");
+    vi.stubEnv("EXPECT_CDP_URL", undefined);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllEnvs();
+  });
+
+  it("reports no warnings for a clean close", async () => {
+    const harness = createPageHarness();
+    const session = await runSession(
+      createBrowserLayer({
+        createPage: harness.createPage,
+        preExtractCookies: () => Effect.succeed([]),
+      }),
+    );
+    await Effect.runPromise(session.open("https://example.com"));
+
+    const result = await Effect.runPromise(session.close());
+
+    expect(result?.closeWarnings).toEqual([]);
+  });
+
+  it("reports a browser close timeout instead of a clean close", async () => {
+    vi.useFakeTimers();
+    const harness = createPageHarness();
+    harness.browser.close.mockImplementation(() => new Promise<void>(() => {}));
+    const session = await runSession(
+      createBrowserLayer({
+        createPage: harness.createPage,
+        preExtractCookies: () => Effect.succeed([]),
+      }),
+    );
+    await Effect.runPromise(session.open("https://example.com"));
+
+    const closing = Effect.runPromise(session.close());
+    await vi.advanceTimersByTimeAsync(BROWSER_CLOSE_TIMEOUT_MS);
+    const result = await closing;
+
+    expect(result?.closeWarnings).toEqual([
+      expect.stringContaining("Timed out closing browser connection"),
+    ]);
+  });
+
+  it("reports an external page close timeout", async () => {
+    vi.useFakeTimers();
+    const harness = createPageHarness(true);
+    harness.page.close.mockImplementation(() => new Promise<void>(() => {}));
+    const session = await runSession(
+      createBrowserLayer({
+        createPage: harness.createPage,
+        preExtractCookies: () => Effect.succeed([]),
+      }),
+    );
+    await Effect.runPromise(session.open("https://example.com"));
+
+    const closing = Effect.runPromise(session.close());
+    await vi.advanceTimersByTimeAsync(BROWSER_CLOSE_TIMEOUT_MS);
+    await vi.advanceTimersByTimeAsync(BROWSER_CLOSE_TIMEOUT_MS);
+    const result = await closing;
+
+    expect(result?.closeWarnings).toEqual([
+      expect.stringContaining("Timed out closing browser page"),
+    ]);
+  });
+
+  it("makes a later open wait for the disposal of an abandoned close", async () => {
+    const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 50));
+    const first = createPageHarness();
+    const second = createPageHarness();
+    const releaseFirstClose = Promise.withResolvers<void>();
+    first.browser.close.mockImplementation(() => releaseFirstClose.promise);
+    const harnesses = [first, second];
+    const createPageCalls = vi.fn();
+    const createPage: typeof Browser.Service.createPage = () => {
+      createPageCalls();
+      const harness = harnesses.shift();
+      if (!harness) {
+        return Effect.die("unexpected createPage call");
+      }
+      return harness.createPage(undefined);
+    };
+    const session = await runSession(
+      createBrowserLayer({ createPage, preExtractCookies: () => Effect.succeed([]) }),
+    );
+    await Effect.runPromise(session.open("https://first.example.com"));
+
+    const closing = Effect.runFork(session.close());
+    await settle();
+    closing.interruptUnsafe();
+    const reopening = Effect.runPromise(session.open("https://second.example.com"));
+    await settle();
+
+    expect(createPageCalls).toHaveBeenCalledTimes(1);
+
+    releaseFirstClose.resolve();
+    await reopening;
+
+    expect(createPageCalls).toHaveBeenCalledTimes(2);
+    expect(await Effect.runPromise(session.requirePage())).toBe(second.page);
+    await Effect.runPromise(session.close());
   });
 });

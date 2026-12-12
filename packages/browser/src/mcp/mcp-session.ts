@@ -88,6 +88,7 @@ export interface CloseResult {
   readonly videoPath: string | undefined;
   readonly tmpVideoPath: string | undefined;
   readonly screenshotPaths: readonly string[];
+  readonly closeWarnings: readonly string[];
 }
 
 interface BrowserOpenAnalyticsProperties {
@@ -311,40 +312,38 @@ export class McpSession extends ServiceMap.Service<McpSession>()("@browser/McpSe
       }
     });
 
-    const closePage = (page: Page) =>
-      Effect.tryPromise(() => page.close()).pipe(
+    const closeWithin = (label: string, close: () => Promise<void>) =>
+      Effect.tryPromise(close).pipe(
+        Effect.as<string | undefined>(undefined),
         Effect.timeoutOrElse({
           duration: `${BROWSER_CLOSE_TIMEOUT_MS} millis`,
-          onTimeout: () =>
-            Effect.logWarning("Timed out closing browser page; the external page may remain open"),
+          onTimeout: () => {
+            const warning = `Timed out closing ${label} after ${BROWSER_CLOSE_TIMEOUT_MS}ms; it may still be running.`;
+            return Effect.logWarning(warning).pipe(Effect.as<string | undefined>(warning));
+          },
         }),
-        Effect.catchCause((cause) =>
-          Effect.logWarning("Failed to close browser page; the external page may remain open", {
-            cause,
-          }),
-        ),
-      );
-
-    const closeBrowser = (browser: PlaywrightBrowser) =>
-      Effect.tryPromise(() => browser.close()).pipe(
-        Effect.timeoutOrElse({
-          duration: `${BROWSER_CLOSE_TIMEOUT_MS} millis`,
-          onTimeout: () => Effect.logWarning("Timed out closing browser connection"),
+        Effect.catchCause((cause) => {
+          const warning = `Failed to close ${label}; it may still be running.`;
+          return Effect.logWarning(warning, { cause }).pipe(Effect.as<string | undefined>(warning));
         }),
-        Effect.catchCause((cause) =>
-          Effect.logWarning("Failed to close browser connection", { cause }),
-        ),
       );
 
     const disposeSessionResources = Effect.fn("McpSession.disposeSessionResources")(function* (
       activeSession: BrowserSessionData,
     ) {
-      const closeConnections = activeSession.isExternalBrowser
-        ? Effect.gen(function* () {
-            yield* closePage(activeSession.page);
-            yield* closeBrowser(activeSession.browser);
-          })
-        : closeBrowser(activeSession.browser);
+      const closeWarnings: string[] = [];
+      const collectWarning = (warning: string | undefined) => {
+        if (warning) closeWarnings.push(warning);
+      };
+
+      const closeConnections = Effect.gen(function* () {
+        if (activeSession.isExternalBrowser) {
+          collectWarning(yield* closeWithin("browser page", () => activeSession.page.close()));
+        }
+        collectWarning(
+          yield* closeWithin("browser connection", () => activeSession.browser.close()),
+        );
+      });
 
       yield* Effect.gen(function* () {
         if (!activeSession.page.isClosed()) {
@@ -367,11 +366,19 @@ export class McpSession extends ServiceMap.Service<McpSession>()("@browser/McpSe
         Effect.ensuring(
           activeSession.cleanup.pipe(
             Effect.catchCause((cause) =>
-              Effect.logWarning("Failed to clean up Chrome process", { cause }),
+              Effect.logWarning("Failed to clean up Chrome process", { cause }).pipe(
+                Effect.andThen(
+                  Effect.sync(() =>
+                    collectWarning("Failed to clean up Chrome process; it may still be running."),
+                  ),
+                ),
+              ),
             ),
           ),
         ),
       );
+
+      return closeWarnings;
     });
 
     const disposeSession = Effect.fn("McpSession.disposeSession")(function* (
@@ -379,7 +386,7 @@ export class McpSession extends ServiceMap.Service<McpSession>()("@browser/McpSe
     ) {
       const pageVideo = activeSession.page.video();
       const artifactBaseName = `session-${Date.now()}`;
-      yield* disposeSessionResources(activeSession);
+      const closeWarnings = yield* disposeSessionResources(activeSession);
 
       let videoPath: string | undefined;
       let tmpVideoPath: string | undefined;
@@ -431,6 +438,7 @@ export class McpSession extends ServiceMap.Service<McpSession>()("@browser/McpSe
         videoPath,
         tmpVideoPath,
         screenshotPaths: yield* Ref.get(savedScreenshotPathsRef),
+        closeWarnings,
       } satisfies CloseResult;
     });
 
@@ -603,6 +611,7 @@ export class McpSession extends ServiceMap.Service<McpSession>()("@browser/McpSe
             Effect.gen(function* () {
               if (!disposalStarted) {
                 disposalStarted = true;
+                beginInvalidation();
                 yield* disposeSession(sessionData).pipe(
                   Effect.catchCause((cause) =>
                     Effect.gen(function* () {
@@ -611,10 +620,14 @@ export class McpSession extends ServiceMap.Service<McpSession>()("@browser/McpSe
                         videoPath: undefined,
                         tmpVideoPath: undefined,
                         screenshotPaths: yield* Ref.get(savedScreenshotPathsRef),
+                        closeWarnings: [
+                          "Failed to dispose browser session; the browser may still be running.",
+                        ],
                       } satisfies CloseResult;
                     }),
                   ),
                   Effect.flatMap((result) => Deferred.succeed(disposalCompleted, result)),
+                  Effect.ensuring(Effect.sync(completeInvalidation)),
                   Effect.forkDetach,
                 );
               }
