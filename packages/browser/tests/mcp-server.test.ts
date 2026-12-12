@@ -261,6 +261,7 @@ describe("MCP server tools", () => {
     await openWithOverlay();
     const text = textContent(await callTool("accessibility_audit"));
     expect(text).toContain("html-has-lang");
+    expect(text).toContain("input_label_visible");
     expect(text).not.toContain("#document-fragment");
     expect(text).not.toContain(AGENT_OVERLAY_CONTAINER_ID);
 
