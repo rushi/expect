@@ -36,7 +36,7 @@ const createOwnedBrowserHarness = (isCloseHung: boolean) => {
       browser: browser as never,
       context: context as never,
       page: page as never,
-      cleanup: Effect.sync(killOwnedProcess),
+      cleanup: Effect.sync(killOwnedProcess).pipe(Effect.as(undefined)),
       isExternalBrowser: false,
       ownsBrowserServer: true,
     });
@@ -90,6 +90,21 @@ describe("McpSession owned browser process cleanup", () => {
     expect(result?.tmpVideoPath).toBe(harness.saveAs.mock.calls[0]?.[0]);
     expect(harness.browser.close).toHaveBeenCalledOnce();
     expect(harness.killOwnedProcess).toHaveBeenCalledOnce();
+  });
+
+  it("reports owned process cleanup warnings in the close result", async () => {
+    const harness = createOwnedBrowserHarness(false);
+    const warning = "Failed to kill owned browser process; it may still be running.";
+    const createPage: typeof Browser.Service.createPage = (url, options = {}) =>
+      harness
+        .createPage(url, options)
+        .pipe(Effect.map((result) => ({ ...result, cleanup: Effect.succeed(warning) })));
+    const session = await runSession(createPage);
+    await Effect.runPromise(session.open("https://example.com"));
+
+    const result = await Effect.runPromise(session.close());
+
+    expect(result?.closeWarnings).toEqual([warning]);
   });
 
   it("kills the owned browser process when browser.close hangs", async () => {

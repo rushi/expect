@@ -63,7 +63,7 @@ export interface BrowserSessionData {
   readonly browser: PlaywrightBrowser;
   readonly context: BrowserContext;
   readonly page: Page;
-  readonly cleanup: Effect.Effect<void>;
+  readonly cleanup: Effect.Effect<string | undefined>;
   readonly disposal: Effect.Effect<CloseResult>;
   readonly isExternalBrowser: boolean;
   readonly ownsBrowserServer: boolean;
@@ -371,17 +371,15 @@ export class McpSession extends ServiceMap.Service<McpSession>()("@browser/McpSe
         yield* closeConnections;
       }).pipe(
         Effect.ensuring(
-          activeSession.cleanup.pipe(
-            Effect.catchCause((cause) =>
-              Effect.logWarning("Failed to clean up Chrome process", { cause }).pipe(
-                Effect.andThen(
-                  Effect.sync(() =>
-                    collectWarning("Failed to clean up Chrome process; it may still be running."),
-                  ),
-                ),
-              ),
-            ),
-          ),
+          Effect.gen(function* () {
+            const warning = yield* activeSession.cleanup.pipe(
+              Effect.catchCause((cause) => {
+                const warning = "Failed to clean up Chrome process; it may still be running.";
+                return Effect.logWarning(warning, { cause }).pipe(Effect.as(warning));
+              }),
+            );
+            collectWarning(warning);
+          }),
         ),
       );
 
@@ -649,7 +647,7 @@ export class McpSession extends ServiceMap.Service<McpSession>()("@browser/McpSe
           browser: pageResult.browser,
           context: pageResult.context,
           page: pageResult.page,
-          cleanup: useSystemChrome ? chromeCleanup : pageResult.cleanup,
+          cleanup: useSystemChrome ? chromeCleanup.pipe(Effect.as(undefined)) : pageResult.cleanup,
           disposal: Effect.uninterruptibleMask((restore) =>
             Effect.gen(function* () {
               if (!disposalStarted) {

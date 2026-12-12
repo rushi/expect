@@ -63,13 +63,18 @@ const toBrowserLaunchError = (cause: unknown) =>
 
 const killBrowserServer = (server: BrowserServer) =>
   Effect.tryPromise(() => server.kill()).pipe(
+    Effect.as(undefined),
     Effect.timeoutOrElse({
       duration: `${BROWSER_CLOSE_TIMEOUT_MS} millis`,
-      onTimeout: () => Effect.logWarning("Timed out killing owned browser process"),
+      onTimeout: () => {
+        const warning = "Timed out killing owned browser process; it may still be running.";
+        return Effect.logWarning(warning).pipe(Effect.as(warning));
+      },
     }),
-    Effect.catchCause((cause) =>
-      Effect.logWarning("Failed to kill owned browser process", { cause }),
-    ),
+    Effect.catchCause((cause) => {
+      const warning = "Failed to kill owned browser process; it may still be running.";
+      return Effect.logWarning(warning, { cause }).pipe(Effect.as(warning));
+    }),
   );
 
 const launchOwnedBrowser = Effect.fn("Browser.launchOwnedBrowser")(function* (
@@ -262,7 +267,7 @@ export class Browser extends ServiceMap.Service<Browser>()("@browser/Browser", {
             )
           : yield* launchBrowser(browserType, launchOptions, options.videoOutputDir !== undefined);
       const { browser, server: ownedServer } = launched;
-      const cleanup = ownedServer ? killBrowserServer(ownedServer) : Effect.void;
+      const cleanup = ownedServer ? killBrowserServer(ownedServer) : Effect.succeed(undefined);
 
       const isCdpConnected = Option.isSome(cdpUrl);
       let createdPage: Page | undefined;
