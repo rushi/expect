@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 const {
   defaultBrowserMock,
@@ -284,6 +284,10 @@ describe("Browser.createPage cleanup", () => {
 describe("Browser.createPage owned process cleanup", () => {
   const ownedServer = { wsEndpoint: () => "ws://127.0.0.1:1/owned", kill: killServerMock };
 
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   beforeEach(() => {
     vi.clearAllMocks();
     gotoMock.mockResolvedValue(undefined);
@@ -321,7 +325,7 @@ describe("Browser.createPage owned process cleanup", () => {
       timeout: CDP_CONNECT_TIMEOUT_MS,
     });
     expect(killServerMock).toHaveBeenCalledOnce();
-    expect(result).toMatchObject({ hasRemoteVideo: true, isExternalBrowser: false });
+    expect(result).toMatchObject({ ownsBrowserServer: true, isExternalBrowser: false });
   });
 
   it("keeps plain launch and no owned process for a non-recording session", async () => {
@@ -336,7 +340,7 @@ describe("Browser.createPage owned process cleanup", () => {
     expect(launchMock).toHaveBeenCalledOnce();
     expect(launchServerMock).not.toHaveBeenCalled();
     expect(killServerMock).not.toHaveBeenCalled();
-    expect(result).toMatchObject({ hasRemoteVideo: false });
+    expect(result).toMatchObject({ ownsBrowserServer: false });
   });
 
   it("kills the owned process even when close hangs during setup failure", async () => {
@@ -354,7 +358,6 @@ describe("Browser.createPage owned process cleanup", () => {
 
     expect(await outcome).toContain("newPage failed");
     expect(killServerMock).toHaveBeenCalledOnce();
-    vi.useRealTimers();
   });
 
   it("kills the owned process when connecting to it fails", async () => {
@@ -365,6 +368,21 @@ describe("Browser.createPage owned process cleanup", () => {
         browser.createPage(undefined, { videoOutputDir: "/tmp/expect-video" }),
       ),
     ).rejects.toThrow("connect failed");
+
+    expect(killServerMock).toHaveBeenCalledOnce();
+  });
+
+  it("kills the owned process when connecting is interrupted", async () => {
+    connectMock.mockReturnValue(new Promise(() => undefined));
+    const opening = Effect.runFork(
+      Effect.gen(function* () {
+        const browser = yield* Browser;
+        return yield* browser.createPage(undefined, { videoOutputDir: "/tmp/expect-video" });
+      }).pipe(Effect.provide(Browser.layer)),
+    );
+    await vi.waitFor(() => expect(connectMock).toHaveBeenCalled());
+
+    await Effect.runPromise(Fiber.interrupt(opening));
 
     expect(killServerMock).toHaveBeenCalledOnce();
   });
@@ -381,7 +399,7 @@ describe("Browser.createPage owned process cleanup", () => {
 
     expect(launchServerMock).not.toHaveBeenCalled();
     expect(killServerMock).not.toHaveBeenCalled();
-    expect(result).toMatchObject({ hasRemoteVideo: false, isExternalBrowser: true });
+    expect(result).toMatchObject({ ownsBrowserServer: false, isExternalBrowser: true });
   });
 });
 

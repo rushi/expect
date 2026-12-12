@@ -66,7 +66,7 @@ export interface BrowserSessionData {
   readonly cleanup: Effect.Effect<void>;
   readonly disposal: Effect.Effect<CloseResult>;
   readonly isExternalBrowser: boolean;
-  readonly hasRemoteVideo: boolean;
+  readonly ownsBrowserServer: boolean;
   readonly consoleMessages: ConsoleEntry[];
   readonly networkRequests: NetworkEntry[];
   readonly trackedPages: Set<Page>;
@@ -426,7 +426,7 @@ export class McpSession extends ServiceMap.Service<McpSession>()("@browser/McpSe
       const pageVideo = activeSession.page.video();
       const artifactBaseName = `session-${Date.now()}`;
       const remoteVideoPath =
-        activeSession.hasRemoteVideo && pageVideo
+        activeSession.ownsBrowserServer && pageVideo
           ? yield* saveRemoteVideo(activeSession.page, pageVideo, artifactBaseName)
           : undefined;
       const closeWarnings = yield* disposeSessionResources(activeSession);
@@ -434,7 +434,7 @@ export class McpSession extends ServiceMap.Service<McpSession>()("@browser/McpSe
       let videoPath: string | undefined = remoteVideoPath;
       let tmpVideoPath: string | undefined = remoteVideoPath;
 
-      if (pageVideo && !activeSession.hasRemoteVideo) {
+      if (pageVideo && !activeSession.ownsBrowserServer) {
         videoPath = yield* Effect.tryPromise(() => pageVideo.path()).pipe(
           Effect.timeoutOrElse({
             duration: `${VIDEO_PATH_TIMEOUT_MS} millis`,
@@ -678,7 +678,7 @@ export class McpSession extends ServiceMap.Service<McpSession>()("@browser/McpSe
             }),
           ),
           isExternalBrowser: useSystemChrome || pageResult.isExternalBrowser,
-          hasRemoteVideo: !useSystemChrome && pageResult.hasRemoteVideo,
+          ownsBrowserServer: pageResult.ownsBrowserServer,
           consoleMessages: [],
           networkRequests: [],
           trackedPages: new Set(),

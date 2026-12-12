@@ -91,7 +91,7 @@ describe("McpSession cookie pre-extraction", () => {
         } as never,
         cleanup: Effect.void,
         isExternalBrowser: false,
-        hasRemoteVideo: false,
+        ownsBrowserServer: false,
       });
     };
     let preExtractCookiesCallCount = 0;
@@ -152,7 +152,7 @@ describe("McpSession cookie pre-extraction", () => {
         } as never,
         cleanup: Effect.void,
         isExternalBrowser: false,
-        hasRemoteVideo: false,
+        ownsBrowserServer: false,
       });
     };
     let preExtractCookiesCallCount = 0;
@@ -269,7 +269,7 @@ const createPageHarness = (isExternalBrowser = false, videoPath?: string) => {
       page: page as never,
       cleanup: Effect.void,
       isExternalBrowser,
-      hasRemoteVideo: false,
+      ownsBrowserServer: false,
     });
 
   return {

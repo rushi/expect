@@ -1,13 +1,7 @@
 import { Browsers, Cookies, layerLive, browserKeyOf, Cookie } from "@expect/cookies";
 import type { Browser as BrowserProfile } from "@expect/cookies";
 import { chromium, webkit, firefox } from "playwright";
-import type {
-  Browser as PlaywrightBrowser,
-  BrowserServer,
-  BrowserType,
-  Locator,
-  Page,
-} from "playwright";
+import type { BrowserServer, BrowserType, Locator, Page } from "playwright";
 import type { BrowserEngine } from "./types";
 import { Array as Arr, Effect, Exit, Layer, Option, ServiceMap } from "effect";
 
@@ -86,10 +80,12 @@ const launchOwnedBrowser = Effect.fn("Browser.launchOwnedBrowser")(function* (
     try: () => browserType.launchServer(launchOptions),
     catch: toBrowserLaunchError,
   });
-  const browser: PlaywrightBrowser = yield* Effect.tryPromise({
+  const browser = yield* Effect.tryPromise({
     try: () => browserType.connect(server.wsEndpoint(), { timeout: CDP_CONNECT_TIMEOUT_MS }),
     catch: toBrowserLaunchError,
-  }).pipe(Effect.onError(() => killBrowserServer(server)));
+  }).pipe(
+    Effect.onExit((exit) => (Exit.isSuccess(exit) ? Effect.void : killBrowserServer(server))),
+  );
 
   return { browser, server };
 });
@@ -359,7 +355,7 @@ export class Browser extends ServiceMap.Service<Browser>()("@browser/Browser", {
           page,
           cleanup,
           isExternalBrowser: isCdpConnected,
-          hasRemoteVideo: ownedServer !== undefined,
+          ownsBrowserServer: ownedServer !== undefined,
         };
       });
 

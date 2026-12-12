@@ -38,10 +38,10 @@ const createOwnedBrowserHarness = (isCloseHung: boolean) => {
       page: page as never,
       cleanup: Effect.sync(killOwnedProcess),
       isExternalBrowser: false,
-      hasRemoteVideo: true,
+      ownsBrowserServer: true,
     });
 
-  return { browser, createPage, killOwnedProcess, page, saveAs };
+  return { browser, createPage, killOwnedProcess, saveAs };
 };
 
 const runSession = (createPage: typeof Browser.Service.createPage) =>
