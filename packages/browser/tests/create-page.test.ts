@@ -56,12 +56,17 @@ vi.mock("@expect/cookies", async () => {
   };
 });
 
+const launchServerMock = vi.hoisted(() => vi.fn());
+const connectMock = vi.hoisted(() => vi.fn());
+const killServerMock = vi.hoisted(() => vi.fn());
 const webkitLaunchMock = vi.hoisted(() => vi.fn());
 const firefoxLaunchMock = vi.hoisted(() => vi.fn());
 
 vi.mock("playwright", () => ({
   chromium: {
     launch: launchMock,
+    launchServer: launchServerMock,
+    connect: connectMock,
     connectOverCDP: connectOverCdpMock,
   },
   webkit: {
@@ -74,6 +79,7 @@ vi.mock("playwright", () => ({
 
 import { Effect, Fiber, Option } from "effect";
 import { Browser, runBrowser } from "../src/browser";
+import { BROWSER_CLOSE_TIMEOUT_MS, CDP_CONNECT_TIMEOUT_MS } from "../src/constants";
 
 const heliumProfile = {
   _tag: "ChromiumBrowser" as const,
@@ -272,6 +278,110 @@ describe("Browser.createPage cleanup", () => {
     ).rejects.toThrow("newPage failed");
 
     expect(closeMock).toHaveBeenCalledOnce();
+  });
+});
+
+describe("Browser.createPage owned process cleanup", () => {
+  const ownedServer = { wsEndpoint: () => "ws://127.0.0.1:1/owned", kill: killServerMock };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    gotoMock.mockResolvedValue(undefined);
+    newPageMock.mockResolvedValue({ goto: gotoMock });
+    addInitScriptMock.mockResolvedValue(undefined);
+    pagesMock.mockReturnValue([]);
+    newContextMock.mockResolvedValue({
+      newPage: newPageMock,
+      addCookies: addCookiesMock,
+      addInitScript: addInitScriptMock,
+      pages: pagesMock,
+    });
+    closeMock.mockResolvedValue(undefined);
+    killServerMock.mockResolvedValue(undefined);
+    launchServerMock.mockResolvedValue(ownedServer);
+    connectMock.mockResolvedValue({ newContext: newContextMock, close: closeMock });
+    contextsMock.mockReturnValue([
+      { newPage: newPageMock, addInitScript: addInitScriptMock, pages: pagesMock },
+    ]);
+    connectOverCdpMock.mockResolvedValue({ contexts: contextsMock, close: closeMock });
+    defaultBrowserMock.mockReturnValue(Effect.succeed(Option.none()));
+    browserListMock.mockReturnValue(Effect.succeed([]));
+  });
+
+  it("launches a recording session through a browser server and kills it on cleanup", async () => {
+    const result = await runBrowser((browser) =>
+      browser
+        .createPage("https://example.com", { videoOutputDir: "/tmp/expect-video" })
+        .pipe(Effect.tap((pageResult) => pageResult.cleanup)),
+    );
+
+    expect(launchServerMock).toHaveBeenCalledOnce();
+    expect(launchMock).not.toHaveBeenCalled();
+    expect(connectMock).toHaveBeenCalledWith("ws://127.0.0.1:1/owned", {
+      timeout: CDP_CONNECT_TIMEOUT_MS,
+    });
+    expect(killServerMock).toHaveBeenCalledOnce();
+    expect(result).toMatchObject({ hasRemoteVideo: true, isExternalBrowser: false });
+  });
+
+  it("keeps plain launch and no owned process for a non-recording session", async () => {
+    launchMock.mockResolvedValue({ newContext: newContextMock, close: closeMock });
+
+    const result = await runBrowser((browser) =>
+      browser
+        .createPage("https://example.com")
+        .pipe(Effect.tap((pageResult) => pageResult.cleanup)),
+    );
+
+    expect(launchMock).toHaveBeenCalledOnce();
+    expect(launchServerMock).not.toHaveBeenCalled();
+    expect(killServerMock).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ hasRemoteVideo: false });
+  });
+
+  it("kills the owned process even when close hangs during setup failure", async () => {
+    vi.useFakeTimers();
+    newPageMock.mockRejectedValue(new Error("newPage failed"));
+    closeMock.mockReturnValue(new Promise(() => undefined));
+
+    const outcome = runBrowser((browser) =>
+      browser.createPage(undefined, { videoOutputDir: "/tmp/expect-video" }),
+    ).then(
+      () => "resolved",
+      (error: Error) => error.message,
+    );
+    await vi.advanceTimersByTimeAsync(BROWSER_CLOSE_TIMEOUT_MS + 1);
+
+    expect(await outcome).toContain("newPage failed");
+    expect(killServerMock).toHaveBeenCalledOnce();
+    vi.useRealTimers();
+  });
+
+  it("kills the owned process when connecting to it fails", async () => {
+    connectMock.mockRejectedValue(new Error("connect failed"));
+
+    await expect(
+      runBrowser((browser) =>
+        browser.createPage(undefined, { videoOutputDir: "/tmp/expect-video" }),
+      ),
+    ).rejects.toThrow("connect failed");
+
+    expect(killServerMock).toHaveBeenCalledOnce();
+  });
+
+  it("never owns or kills a process for an external CDP browser", async () => {
+    const result = await runBrowser((browser) =>
+      browser
+        .createPage(undefined, {
+          cdpUrl: Option.some("ws://127.0.0.1:9222"),
+          videoOutputDir: "/tmp/expect-video",
+        })
+        .pipe(Effect.tap((pageResult) => pageResult.cleanup)),
+    );
+
+    expect(launchServerMock).not.toHaveBeenCalled();
+    expect(killServerMock).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ hasRemoteVideo: false, isExternalBrowser: true });
   });
 });
 

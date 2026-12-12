@@ -1,5 +1,5 @@
 import * as path from "node:path";
-import type { Browser as PlaywrightBrowser, BrowserContext, Page } from "playwright";
+import type { Browser as PlaywrightBrowser, BrowserContext, Page, Video } from "playwright";
 import {
   Config,
   Deferred,
@@ -66,6 +66,7 @@ export interface BrowserSessionData {
   readonly cleanup: Effect.Effect<void>;
   readonly disposal: Effect.Effect<CloseResult>;
   readonly isExternalBrowser: boolean;
+  readonly hasRemoteVideo: boolean;
   readonly consoleMessages: ConsoleEntry[];
   readonly networkRequests: NetworkEntry[];
   readonly trackedPages: Set<Page>;
@@ -387,17 +388,53 @@ export class McpSession extends ServiceMap.Service<McpSession>()("@browser/McpSe
       return closeWarnings;
     });
 
+    const saveRemoteVideo = Effect.fn("McpSession.saveRemoteVideo")(function* (
+      page: Page,
+      video: Video,
+      artifactBaseName: string,
+    ) {
+      const destination = path.join(TMP_ARTIFACT_OUTPUT_DIRECTORY, `${artifactBaseName}.webm`);
+      yield* fileSystem
+        .makeDirectory(TMP_ARTIFACT_OUTPUT_DIRECTORY, { recursive: true })
+        .pipe(
+          Effect.catchCause((cause) =>
+            Effect.logDebug("Failed to create /tmp artifact directory", { cause }),
+          ),
+        );
+
+      return yield* Effect.tryPromise(async () => {
+        await page.close();
+        await video.saveAs(destination);
+        return destination;
+      }).pipe(
+        Effect.timeoutOrElse({
+          duration: `${VIDEO_PATH_TIMEOUT_MS} millis`,
+          onTimeout: () =>
+            Effect.logWarning("Timed out saving Playwright video").pipe(Effect.as(undefined)),
+        }),
+        Effect.catchCause((cause) =>
+          Effect.logWarning("Failed to save Playwright video", { cause }).pipe(
+            Effect.as(undefined),
+          ),
+        ),
+      );
+    });
+
     const disposeSession = Effect.fn("McpSession.disposeSession")(function* (
       activeSession: BrowserSessionData,
     ) {
       const pageVideo = activeSession.page.video();
       const artifactBaseName = `session-${Date.now()}`;
+      const remoteVideoPath =
+        activeSession.hasRemoteVideo && pageVideo
+          ? yield* saveRemoteVideo(activeSession.page, pageVideo, artifactBaseName)
+          : undefined;
       const closeWarnings = yield* disposeSessionResources(activeSession);
 
-      let videoPath: string | undefined;
-      let tmpVideoPath: string | undefined;
+      let videoPath: string | undefined = remoteVideoPath;
+      let tmpVideoPath: string | undefined = remoteVideoPath;
 
-      if (pageVideo) {
+      if (pageVideo && !activeSession.hasRemoteVideo) {
         videoPath = yield* Effect.tryPromise(() => pageVideo.path()).pipe(
           Effect.timeoutOrElse({
             duration: `${VIDEO_PATH_TIMEOUT_MS} millis`,
@@ -641,6 +678,7 @@ export class McpSession extends ServiceMap.Service<McpSession>()("@browser/McpSe
             }),
           ),
           isExternalBrowser: useSystemChrome || pageResult.isExternalBrowser,
+          hasRemoteVideo: !useSystemChrome && pageResult.hasRemoteVideo,
           consoleMessages: [],
           networkRequests: [],
           trackedPages: new Set(),
