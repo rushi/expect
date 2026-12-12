@@ -1,6 +1,6 @@
 {
   "name": "@rushiv/expect-cli",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "description": "Let agents test your code in a real browser",
   "keywords": [
     "agents",
@@ -21,9 +21,6 @@
     "url": "https://github.com/rushi/expect",
     "directory": "apps/cli"
   },
-  "publishConfig": {
-    "access": "public"
-  },
   "bin": {
     "expect": "./dist/index.js",
     "expect-agent": "./dist/index.js",
@@ -42,6 +39,9 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     }
+  },
+  "publishConfig": {
+    "access": "public"
   },
   "scripts": {
     "build": "vp pack",

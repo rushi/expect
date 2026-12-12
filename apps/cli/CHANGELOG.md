@@ -1,10 +1,42 @@
 # expect-cli
 
+## 0.1.7
+
+### Fixed
+
+- Remove the `ink-link` runtime dependency in [#1](https://github.com/rushi/expect/pull/1).
+- Harden browser daemon recovery and the MCP tool lifecycle in [#3](https://github.com/rushi/expect/pull/3).
+- Own recording processes and preserve video artifacts in [#2](https://github.com/rushi/expect/pull/2).
+
+**Full Changelog**: https://github.com/rushi/expect/compare/@rushiv/expect-cli@0.1.6...@rushiv/expect-cli@0.1.7
+
 ## 0.1.6
 
-### Patch Changes
+### Fixed
 
-- 9538784: Fix orphaned MCP, ACP, browser, and daemon processes during setup and shutdown.
+- Terminate MCP and Chrome processes cleanly.
+- Dispose browser sessions according to their ownership.
+- Isolate ACP stream session lifecycles.
+- Coordinate browser daemon startup ownership.
+- Allow natural exits after cleanup.
+
+**Full Changelog**: https://github.com/rushi/expect/compare/@rushiv/expect-cli@0.1.5...@rushiv/expect-cli@0.1.6
+
+## 0.1.5
+
+### Fixed
+
+- Fetch and install skills from `rushi/expect`, and restore `SKILL.md`.
+
+**Full Changelog**: https://github.com/rushi/expect/compare/@rushiv/expect-cli@0.1.4...@rushiv/expect-cli@0.1.5
+
+## 0.1.4
+
+### Changed
+
+- Publish the CLI as `@rushiv/expect-cli` from the `rushi/expect` fork.
+
+**Full Changelog**: https://github.com/rushi/expect/compare/expect-cli@0.0.26...@rushiv/expect-cli@0.1.4
 
 ## 0.1.3
 
