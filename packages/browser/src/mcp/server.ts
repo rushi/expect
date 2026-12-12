@@ -280,7 +280,7 @@ export const createBrowserMcpServer = <E>(
     {
       title: "Execute Playwright",
       description:
-        "Execute Playwright code in the Node.js context. Available globals: page (Page), context (BrowserContext), browser (Browser), ref (function: ref ID from snapshot → Playwright Locator). Supports await. Use `return` to collect data — response is JSON: { result: <your value>, resultFile: '<tmp path>' }. The result file persists until close so you can read or grep it later. With snapshotAfter=true, the response also includes a snapshot field with fresh refs. Without a return value, responds 'OK' (or just the snapshot if snapshotAfter=true).",
+        "Execute Playwright code in the Node.js context. Available globals: page (Page), context (BrowserContext), browser (Browser), ref (function: ref ID from snapshot → Playwright Locator). Supports await. Use `return` to collect data. The response is JSON: { result: <your value>, resultFile: '<tmp path>' }. The result file persists until close so you can read or grep it later. With snapshotAfter=true, the response also includes a snapshot field with fresh refs. Without a return value, responds 'OK' (or just the snapshot if snapshotAfter=true). Each call runs as a fresh async function: local const/let do not survive between calls, values assigned to globalThis do (e.g. globalThis.base = await context.newPage()), even across close and open. page.screenshot() and locator.screenshot() hide the agent overlay on every page, so a second page kept on globalThis works as a baseline for visual diffs against the main page.",
       inputSchema: {
         code: z.string().describe("Playwright code to execute"),
         description: z
@@ -305,6 +305,7 @@ export const createBrowserMcpServer = <E>(
           const sessionData = yield* session.requireSession();
           const cursorLabel = description ?? "Working…";
 
+          yield* overlay.hideInUserScreenshots(sessionData.page);
           yield* overlay.positionCursorForCode(
             sessionData.page,
             code,
@@ -667,7 +668,10 @@ export const createBrowserMcpServer = <E>(
           const overlay = yield* OverlayController;
           const page = yield* session.requirePage();
           yield* overlay.updateLabel(page, "Running accessibility audit");
-          const result = yield* runAccessibilityAudit(page, { selector, tags });
+          const result = yield* overlay.withHidden(
+            page,
+            runAccessibilityAudit(page, { selector, tags }),
+          );
           if (result.violations.length === 0) {
             return textResult("No accessibility violations found.");
           }

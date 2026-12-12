@@ -14,6 +14,7 @@ const makeRuntime = (session: typeof McpSession.Service) =>
     Layer.mergeAll(
       Layer.succeed(McpSession, session),
       Layer.succeed(OverlayController, {
+        hideInUserScreenshots: () => Effect.void,
         positionCursorForCode: () => Effect.void,
         logAction: () => Effect.void,
         updateLabel: () => Effect.void,

@@ -1,7 +1,11 @@
 import type { Locator, Page } from "playwright";
 import { Effect, Layer, ServiceMap } from "effect";
 import { evaluateRuntime } from "../utils/evaluate-runtime";
-import { AGENT_OVERLAY_CONTAINER_ID } from "../constants";
+import {
+  AGENT_OVERLAY_CONTAINER_ID,
+  OVERLAY_CURSOR_PREPASS_TIMEOUT_MS,
+  OVERLAY_LOCATOR_TIMEOUT_MS,
+} from "../constants";
 import type { ExpectRuntime } from "../generated/runtime-types";
 import type { SnapshotResult } from "../types";
 
@@ -35,6 +39,31 @@ const LOCATOR_PATTERNS: ReadonlyArray<{
   { pattern: /getByPlaceholder\s*\(\s*['"]([^'"]+)['"]\s*\)/, kind: "placeholder" },
   { pattern: /getByTestId\s*\(\s*['"]([^'"]+)['"]\s*\)/, kind: "testId" },
 ];
+
+interface ScreenshotOptions {
+  style?: string;
+}
+
+interface ScreenshotTarget {
+  screenshot: (options?: ScreenshotOptions) => Promise<Buffer>;
+}
+
+const HIDE_OVERLAY_STYLE = `#${AGENT_OVERLAY_CONTAINER_ID} { display: none !important; }`;
+
+const patchedScreenshotPrototypes = new WeakSet<object>();
+
+const patchScreenshotToHideOverlay = (target: ScreenshotTarget) => {
+  const prototype: ScreenshotTarget = Object.getPrototypeOf(target);
+  if (patchedScreenshotPrototypes.has(prototype)) return;
+  patchedScreenshotPrototypes.add(prototype);
+
+  const originalScreenshot = prototype.screenshot;
+  // HACK: user code in the playwright tool gets the raw page, so the shared prototype is patched; a function expression keeps the instance `this`
+  prototype.screenshot = function (this: ScreenshotTarget, options: ScreenshotOptions = {}) {
+    const style = [options.style, HIDE_OVERLAY_STYLE].filter(Boolean).join("\n");
+    return originalScreenshot.call(this, { ...options, style });
+  };
+};
 
 const safeOverlayEval = <K extends keyof ExpectRuntime>(
   page: Page,
@@ -77,13 +106,17 @@ const resolvePlaywrightLocator = (page: Page, match: LocatorMatch): Locator => {
 
 const resolveCssSelector = (locator: Locator) =>
   Effect.tryPromise(() =>
-    locator.evaluate((element: Element) => {
-      const runtime = (globalThis as Record<string, unknown>).__EXPECT_RUNTIME__ as
-        | { cssSelector: (element: Element) => string }
-        | undefined;
-      if (!runtime?.cssSelector) return undefined;
-      return runtime.cssSelector(element);
-    }),
+    locator.evaluate(
+      (element: Element) => {
+        const runtime = (globalThis as Record<string, unknown>).__EXPECT_RUNTIME__ as
+          | { cssSelector: (element: Element) => string }
+          | undefined;
+        if (!runtime?.cssSelector) return undefined;
+        return runtime.cssSelector(element);
+      },
+      undefined,
+      { timeout: OVERLAY_LOCATOR_TIMEOUT_MS },
+    ),
   ).pipe(
     Effect.catchCause((cause) =>
       Effect.logDebug("CSS selector resolution failed", { cause }).pipe(
@@ -114,38 +147,23 @@ export class OverlayController extends ServiceMap.Service<OverlayController>()(
       const withHidden = <A, E>(page: Page, effect: Effect.Effect<A, E>) =>
         Effect.ensuring(hide(page).pipe(Effect.flatMap(() => effect)), show(page));
 
-      const moveCursorToRef = Effect.fn("OverlayController.moveCursorToRef")(function* (
+      const hideInUserScreenshots = Effect.fn("OverlayController.hideInUserScreenshots")(function* (
         page: Page,
-        snapshot: SnapshotResult,
-        refId: string,
-        label: string,
       ) {
-        if (!snapshot.refs[refId]) return;
-        const locator = yield* snapshot.locator(refId);
-        const box = yield* Effect.tryPromise(() => locator.boundingBox()).pipe(
-          Effect.catchTag("UnknownError", () => Effect.succeed(undefined)),
-        );
-        if (!box) return;
-
-        const selector = yield* resolveCssSelector(locator);
-        yield* safeOverlayEval(
-          page,
-          "updateCursor",
-          AGENT_OVERLAY_CONTAINER_ID,
-          box.x + box.width / 2,
-          box.y + box.height / 2,
-          label,
-          selector ?? "",
-        );
+        yield* Effect.sync(() => {
+          patchScreenshotToHideOverlay(page);
+          patchScreenshotToHideOverlay(page.locator("body"));
+        });
       });
 
-      const moveCursorToLocator = Effect.fn("OverlayController.moveCursorToLocator")(function* (
+      const moveCursorToElement = Effect.fn("OverlayController.moveCursorToElement")(function* (
         page: Page,
-        match: LocatorMatch,
+        locator: Locator,
         label: string,
       ) {
-        const locator = resolvePlaywrightLocator(page, match).first();
-        const box = yield* Effect.tryPromise(() => locator.boundingBox()).pipe(
+        const box = yield* Effect.tryPromise(() =>
+          locator.boundingBox({ timeout: OVERLAY_LOCATOR_TIMEOUT_MS }),
+        ).pipe(
           Effect.catchCause((cause) =>
             Effect.logDebug("Bounding box resolution failed", { cause }).pipe(Effect.as(undefined)),
           ),
@@ -224,7 +242,7 @@ export class OverlayController extends ServiceMap.Service<OverlayController>()(
         yield* safeOverlayEval(page, "logAction", AGENT_OVERLAY_CONTAINER_ID, label, code);
       });
 
-      const positionCursorForCode = Effect.fn("OverlayController.positionCursorForCode")(function* (
+      const positionCursor = Effect.fn("OverlayController.positionCursor")(function* (
         page: Page,
         code: string,
         label: string,
@@ -234,14 +252,19 @@ export class OverlayController extends ServiceMap.Service<OverlayController>()(
 
         const refMatch = code.match(REF_PATTERN);
         if (refMatch && snapshot) {
-          yield* moveCursorToRef(page, snapshot, refMatch[1], label);
+          const [, refId] = refMatch;
+          if (snapshot.refs[refId]) {
+            const locator = yield* snapshot.locator(refId);
+            yield* moveCursorToElement(page, locator, label);
+          }
           yield* highlightRefsInCode(page, snapshot, code);
           return;
         }
 
         const locatorMatch = extractLocatorMatch(code);
         if (locatorMatch) {
-          yield* moveCursorToLocator(page, locatorMatch, label);
+          const locator = resolvePlaywrightLocator(page, locatorMatch).first();
+          yield* moveCursorToElement(page, locator, label);
           yield* highlightLocatorsInCode(page, code);
           return;
         }
@@ -249,11 +272,25 @@ export class OverlayController extends ServiceMap.Service<OverlayController>()(
         yield* updateLabel(page, label);
       });
 
+      const positionCursorForCode = (
+        page: Page,
+        code: string,
+        label: string,
+        snapshot: SnapshotResult | undefined,
+      ) =>
+        positionCursor(page, code, label, snapshot).pipe(
+          Effect.timeoutOrElse({
+            duration: OVERLAY_CURSOR_PREPASS_TIMEOUT_MS,
+            onTimeout: () => Effect.logDebug("Overlay cursor pre-pass timed out", { label }),
+          }),
+        );
+
       return {
         updateLabel,
         hide,
         show,
         withHidden,
+        hideInUserScreenshots,
         clearHighlights,
         logAction,
         positionCursorForCode,

@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import { createRequire } from "node:module";
 import type { Page } from "playwright";
 import { Effect, Schema } from "effect";
+import { AGENT_OVERLAY_CONTAINER_ID } from "./constants";
 
 export class AccessibilityAuditError extends Schema.ErrorClass<AccessibilityAuditError>(
   "AccessibilityAuditError",
@@ -79,7 +80,7 @@ export const runAccessibilityAudit = Effect.fn("Accessibility.runAccessibilityAu
 
   let builder = new AxeBuilder({ page });
   const tags = options.tags ?? DEFAULT_WCAG_TAGS;
-  builder = builder.withTags([...tags]);
+  builder = builder.withTags([...tags]).exclude(`#${AGENT_OVERLAY_CONTAINER_ID}`);
   if (options.selector) {
     builder = builder.include(options.selector);
   }
@@ -107,14 +108,23 @@ export const runAccessibilityAudit = Effect.fn("Accessibility.runAccessibilityAu
         Effect.flatMap(() =>
           Effect.tryPromise({
             try: (): Promise<IbmReport> =>
-              page.evaluate(async () => {
+              page.evaluate(async (overlayContainerId) => {
                 const ace = (globalThis as any).ace;
                 const checker = new ace.Checker();
                 const report = await checker.check(document, ["WCAG_2_2"]);
-                return {
-                  results: report.results.map(({ node: _node, ...rest }: any) => rest),
+                const overlayHost = document.getElementById(overlayContainerId);
+                const isOverlayNode = (node: Node | undefined) => {
+                  if (!overlayHost || !node) return false;
+                  const rootNode = node.getRootNode();
+                  const shadowHost = rootNode instanceof ShadowRoot ? rootNode.host : undefined;
+                  return overlayHost.contains(node) || shadowHost === overlayHost;
                 };
-              }),
+                return {
+                  results: report.results
+                    .filter(({ node }: any) => !isOverlayNode(node))
+                    .map(({ node: _node, ...rest }: any) => rest),
+                };
+              }, AGENT_OVERLAY_CONTAINER_ID),
             catch: (cause) =>
               new AccessibilityAuditError({ engine: "ibm-equal-access", cause: String(cause) }),
           }),
