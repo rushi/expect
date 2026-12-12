@@ -1,5 +1,17 @@
 # expect-cli
 
+## 0.1.8
+
+### Fixed
+
+- Keep the agent overlay out of `playwright` tool screenshots and `accessibility_audit` results, and cap the cursor pre-pass that could delay a `playwright` call by about 60s, in [#8](https://github.com/rushi/expect/pull/8).
+
+### Documentation
+
+- Document that `globalThis` values persist across `playwright` calls, plus a baseline screenshot diff recipe, in [#8](https://github.com/rushi/expect/pull/8).
+
+**Full Changelog**: https://github.com/rushi/expect/compare/@rushiv/expect-cli@0.1.7...@rushiv/expect-cli@0.1.8
+
 ## 0.1.7
 
 ### Fixed
