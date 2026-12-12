@@ -21,9 +21,9 @@ The Expect MCP server provides eight tools for browser-based testing and validat
 
 ### Playwright tool state and the agent overlay
 
-Each `playwright` call runs the code as a fresh async function. Local `const` and `let` bindings are gone on the next call, while values assigned to `globalThis` persist until the session closes.
+Each `playwright` call runs the code as a fresh async function. Local `const` and `let` bindings are gone on the next call, while values assigned to `globalThis` persist for the life of the MCP server process. `close` disposes the browser but not those values, so a page stored there is unusable after `close`.
 
-The main `page` carries the agent overlay (cursor, edge glow, status pill). `page.screenshot()` and `locator.screenshot()` hide it automatically, and `accessibility_audit` skips it. Pages opened with `context.newPage()` have no overlay at all.
+In headed sessions, pages carry the agent overlay (cursor, edge glow, status pill), including pages opened with `context.newPage()`. `page.screenshot()` and `locator.screenshot()` hide it on every page, and `accessibility_audit` skips it.
 
 Together these allow a baseline-vs-candidate visual diff across calls:
 

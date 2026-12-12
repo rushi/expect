@@ -3,6 +3,7 @@ import type { AddressInfo } from "node:net";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { AGENT_OVERLAY_CONTAINER_ID } from "../src/constants";
 import { McpRuntime } from "../src/mcp/runtime";
 import { createBrowserMcpServer } from "../src/mcp/server";
 
@@ -38,6 +39,18 @@ const textContent = (result: Awaited<ReturnType<typeof callTool>>): string => {
     (item) => item.type === "text",
   );
   return textItem?.text ?? "";
+};
+
+const PREPASS_TEST_BUDGET_MS = 3_000;
+
+const openWithOverlay = async () => {
+  await callTool("open", { url: testServerUrl });
+  await callTool("playwright", {
+    code: `await page.evaluate((id) => {
+      globalThis.__EXPECT_RUNTIME__.initAgentOverlay(id);
+      globalThis.__EXPECT_RUNTIME__.updateCursor(id, 200, 200, 'Overlay test');
+    }, '${AGENT_OVERLAY_CONTAINER_ID}');`,
+  });
 };
 
 beforeAll(async () => {
@@ -174,45 +187,87 @@ describe("MCP server tools", () => {
   });
 
   it("playwright page and locator screenshots exclude the agent overlay", async () => {
-    await callTool("open", { url: testServerUrl });
+    await openWithOverlay();
     const result = await callTool("playwright", {
       code: `
-        const overlayId = '__expect_agent_overlay__';
-        const hasOverlay = await page.evaluate((id) => Boolean(document.getElementById(id)), overlayId);
+        const overlayId = '${AGENT_OVERLAY_CONTAINER_ID}';
+        const setOverlayDisplay = (display) =>
+          page.evaluate(([id, value]) => { document.getElementById(id).style.display = value; }, [overlayId, display]);
+        const isJpeg = (buffer) => buffer.subarray(0, 2).equals(Buffer.from([0xff, 0xd8]));
+        const isOverlayInDom = await page.evaluate((id) => Boolean(document.getElementById(id)), overlayId);
         const pageShot = await page.screenshot();
         const locatorShot = await page.locator('body').screenshot();
-        await page.evaluate((id) => { document.getElementById(id).style.display = 'none'; }, overlayId);
+        const headingHiddenShot = await page.screenshot({ style: 'h1 { visibility: hidden !important; }' });
+        const pageJpeg = await page.screenshot({ type: 'jpeg' });
+        const locatorJpeg = await page.locator('body').screenshot({ type: 'jpeg' });
+        await setOverlayDisplay('none');
         const cleanPageShot = await page.screenshot();
         const cleanLocatorShot = await page.locator('body').screenshot();
-        await page.evaluate((id) => { document.getElementById(id).style.display = ''; }, overlayId);
+        await setOverlayDisplay('');
         return {
-          hasOverlay,
+          isOverlayInDom,
           pageMatches: pageShot.equals(cleanPageShot),
           locatorMatches: locatorShot.equals(cleanLocatorShot),
+          keepsCallerStyle: !pageShot.equals(headingHiddenShot),
+          forwardsPageOptions: isJpeg(pageJpeg),
+          forwardsLocatorOptions: isJpeg(locatorJpeg),
         };
       `,
     });
     const { result: screenshotCheck } = JSON.parse(textContent(result));
-    expect(screenshotCheck).toEqual({ hasOverlay: true, pageMatches: true, locatorMatches: true });
+    expect(screenshotCheck).toEqual({
+      isOverlayInDom: true,
+      pageMatches: true,
+      locatorMatches: true,
+      keepsCallerStyle: true,
+      forwardsPageOptions: true,
+      forwardsLocatorOptions: true,
+    });
   });
 
   it("playwright cursor pre-pass does not wait for missing locators", async () => {
-    await callTool("open", { url: testServerUrl });
+    await openWithOverlay();
     const startedAt = Date.now();
     const result = await callTool("playwright", {
       code: `await page.getByRole('option').first().waitFor({ timeout: 1000 });`,
     });
     const elapsedMs = Date.now() - startedAt;
     expect(textContent(result)).toContain("Timeout 1000ms exceeded");
-    expect(elapsedMs).toBeLessThan(5_000);
+    expect(elapsedMs).toBeLessThan(PREPASS_TEST_BUDGET_MS);
   });
 
-  it("accessibility_audit ignores the agent overlay", async () => {
-    await callTool("open", { url: testServerUrl });
-    const result = await callTool("accessibility_audit");
-    const text = textContent(result);
+  it("playwright cursor pre-pass does not wait for stale snapshot refs", async () => {
+    await openWithOverlay();
+    const snapshotData = JSON.parse(
+      textContent(await callTool("screenshot", { mode: "snapshot" })),
+    );
+    const refs: Record<string, { name: string }> = snapshotData.refs;
+    const submitRef = Object.entries(refs).find(([, entry]) => entry.name === "Submit");
+    expect(submitRef).toBeDefined();
+    await callTool("playwright", {
+      code: `await page.evaluate(() => document.querySelector('button').remove());`,
+    });
+
+    const startedAt = Date.now();
+    const result = await callTool("playwright", {
+      code: `await ref('${submitRef![0]}').click({ timeout: 1000 });`,
+    });
+    const elapsedMs = Date.now() - startedAt;
+    expect(textContent(result)).toContain("Timeout 1000ms exceeded");
+    expect(elapsedMs).toBeLessThan(PREPASS_TEST_BUDGET_MS);
+  });
+
+  it("accessibility_audit ignores the agent overlay and restores it afterward", async () => {
+    await openWithOverlay();
+    const text = textContent(await callTool("accessibility_audit"));
+    expect(text).toContain("html-has-lang");
     expect(text).not.toContain("#document-fragment");
-    expect(text).not.toContain("__expect_agent_overlay__");
+    expect(text).not.toContain(AGENT_OVERLAY_CONTAINER_ID);
+
+    const displayResult = await callTool("playwright", {
+      code: `return await page.evaluate((id) => document.getElementById(id)?.style.display, '${AGENT_OVERLAY_CONTAINER_ID}');`,
+    });
+    expect(JSON.parse(textContent(displayResult)).result).toBe("");
   });
 
   it("close flushes the session", async () => {
