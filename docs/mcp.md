@@ -19,6 +19,21 @@ The Expect MCP server provides eight tools for browser-based testing and validat
 | **accessibility_audit**   | Run a WCAG accessibility audit using axe-core + IBM Equal Access. Returns violations sorted by severity with CSS selectors and fix guidance.   |
 | **close**                 | Close the browser and end the session. Flushes session video and screenshots to disk.                                                          |
 
+### Playwright tool state and the agent overlay
+
+Each `playwright` call runs the code as a fresh async function. Local `const` and `let` bindings are gone on the next call, while values assigned to `globalThis` persist until the session closes.
+
+The main `page` carries the agent overlay (cursor, edge glow, status pill). `page.screenshot()` and `locator.screenshot()` hide it automatically, and `accessibility_audit` skips it. Pages opened with `context.newPage()` have no overlay at all.
+
+Together these allow a baseline-vs-candidate visual diff across calls:
+
+```js
+globalThis.base = await context.newPage();
+await globalThis.base.goto(page.url());
+await globalThis.base.screenshot({ path: "base.png" });
+await page.screenshot({ path: "candidate.png" });
+```
+
 ---
 
 ## Claude Code

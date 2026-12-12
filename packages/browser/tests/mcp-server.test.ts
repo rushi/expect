@@ -173,6 +173,48 @@ describe("MCP server tools", () => {
     expect(textContent(result)).toContain("Error: intentional test error");
   });
 
+  it("playwright page and locator screenshots exclude the agent overlay", async () => {
+    await callTool("open", { url: testServerUrl });
+    const result = await callTool("playwright", {
+      code: `
+        const overlayId = '__expect_agent_overlay__';
+        const hasOverlay = await page.evaluate((id) => Boolean(document.getElementById(id)), overlayId);
+        const pageShot = await page.screenshot();
+        const locatorShot = await page.locator('body').screenshot();
+        await page.evaluate((id) => { document.getElementById(id).style.display = 'none'; }, overlayId);
+        const cleanPageShot = await page.screenshot();
+        const cleanLocatorShot = await page.locator('body').screenshot();
+        await page.evaluate((id) => { document.getElementById(id).style.display = ''; }, overlayId);
+        return {
+          hasOverlay,
+          pageMatches: pageShot.equals(cleanPageShot),
+          locatorMatches: locatorShot.equals(cleanLocatorShot),
+        };
+      `,
+    });
+    const { result: screenshotCheck } = JSON.parse(textContent(result));
+    expect(screenshotCheck).toEqual({ hasOverlay: true, pageMatches: true, locatorMatches: true });
+  });
+
+  it("playwright cursor pre-pass does not wait for missing locators", async () => {
+    await callTool("open", { url: testServerUrl });
+    const startedAt = Date.now();
+    const result = await callTool("playwright", {
+      code: `await page.getByRole('option').first().waitFor({ timeout: 1000 });`,
+    });
+    const elapsedMs = Date.now() - startedAt;
+    expect(textContent(result)).toContain("Timeout 1000ms exceeded");
+    expect(elapsedMs).toBeLessThan(5_000);
+  });
+
+  it("accessibility_audit ignores the agent overlay", async () => {
+    await callTool("open", { url: testServerUrl });
+    const result = await callTool("accessibility_audit");
+    const text = textContent(result);
+    expect(text).not.toContain("#document-fragment");
+    expect(text).not.toContain("__expect_agent_overlay__");
+  });
+
   it("close flushes the session", async () => {
     const closeResult = await callTool("close");
     expect(textContent(closeResult)).toContain("Browser closed");
