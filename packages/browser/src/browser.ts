@@ -77,7 +77,7 @@ const launchOwnedBrowser = Effect.fn("Browser.launchOwnedBrowser")(function* (
   launchOptions: Parameters<BrowserType["launchServer"]>[0],
 ) {
   const server = yield* Effect.tryPromise({
-    try: () => browserType.launchServer(launchOptions),
+    try: () => browserType.launchServer({ ...launchOptions, host: "127.0.0.1" }),
     catch: toBrowserLaunchError,
   });
   const browser = yield* Effect.tryPromise({
@@ -240,7 +240,7 @@ export class Browser extends ServiceMap.Service<Browser>()("@browser/Browser", {
         executablePath: options.executablePath,
         args: engine === "chromium" && !options.headed ? HEADLESS_CHROMIUM_ARGS : [],
       };
-      const connectedBrowser =
+      const launched =
         cdpUrl._tag === "Some"
           ? yield* Effect.tryPromise({
               try: () => chromium.connectOverCDP(cdpUrl.value),
@@ -261,7 +261,7 @@ export class Browser extends ServiceMap.Service<Browser>()("@browser/Browser", {
               Effect.map((connected) => ({ browser: connected, server: undefined })),
             )
           : yield* launchBrowser(browserType, launchOptions, options.videoOutputDir !== undefined);
-      const { browser, server: ownedServer } = connectedBrowser;
+      const { browser, server: ownedServer } = launched;
       const cleanup = ownedServer ? killBrowserServer(ownedServer) : Effect.void;
 
       const isCdpConnected = Option.isSome(cdpUrl);

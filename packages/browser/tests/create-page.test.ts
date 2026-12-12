@@ -319,7 +319,7 @@ describe("Browser.createPage owned process cleanup", () => {
         .pipe(Effect.tap((pageResult) => pageResult.cleanup)),
     );
 
-    expect(launchServerMock).toHaveBeenCalledOnce();
+    expect(launchServerMock).toHaveBeenCalledWith(expect.objectContaining({ host: "127.0.0.1" }));
     expect(launchMock).not.toHaveBeenCalled();
     expect(connectMock).toHaveBeenCalledWith("ws://127.0.0.1:1/owned", {
       timeout: CDP_CONNECT_TIMEOUT_MS,
