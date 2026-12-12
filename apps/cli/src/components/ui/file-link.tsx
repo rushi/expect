@@ -1,7 +1,7 @@
 import * as path from "node:path";
 import * as url from "node:url";
-import { Text } from "ink";
-import Link from "ink-link";
+import { Text, Transform } from "ink";
+import terminalLink from "terminal-link";
 
 interface FileLinkProps {
   path: string;
@@ -14,9 +14,13 @@ export const FileLink = ({ path: filePath, label }: FileLinkProps) => {
   const absolutePath = isFileUrl(filePath) ? url.fileURLToPath(filePath) : path.resolve(filePath);
   const fileUrl = isFileUrl(filePath) ? filePath : url.pathToFileURL(absolutePath).href;
 
+  const renderLink = (text: string) => terminalLink(text, fileUrl, { fallback: true });
+
   return (
-    <Link url={fileUrl}>
-      <Text>{label ?? absolutePath}</Text>
-    </Link>
+    <Transform transform={renderLink}>
+      <Text>
+        <Text>{label ?? absolutePath}</Text>
+      </Text>
+    </Transform>
   );
 };

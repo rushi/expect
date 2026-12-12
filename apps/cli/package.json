@@ -74,7 +74,6 @@
     "figures": "^6.1.0",
     "hono": "^4.12.9",
     "ink": "^6.0.0",
-    "ink-link": "^5.0.0",
     "ink-spinner": "^5.0.0",
     "jsonc-parser": "^3.3.1",
     "node-notifier": "^10.0.1",
@@ -86,6 +85,7 @@
     "react": "^19.2.4",
     "string-width": "^8.2.0",
     "supports-terminal-graphics": "^0.1.0",
+    "terminal-link": "^5.0.0",
     "which": "^6.0.1",
     "zod": "^4.3.6",
     "zustand": "^5.0.11"
@@ -100,6 +100,8 @@
     "@types/react": "^19.2.14",
     "babel-plugin-react-compiler": "^1.0.0",
     "expect-sdk": "workspace:*",
+    "ink-testing-library": "4.0.0",
+    "supports-hyperlinks": "^4.4.0",
     "typescript": "^5.7.0"
   },
   "optionalDependencies": {
