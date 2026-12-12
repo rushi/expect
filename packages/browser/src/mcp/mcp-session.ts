@@ -1,5 +1,5 @@
 import * as path from "node:path";
-import type { Browser as PlaywrightBrowser, BrowserContext, Page } from "playwright";
+import type { Browser as PlaywrightBrowser, BrowserContext, Page, Video } from "playwright";
 import {
   Config,
   Deferred,
@@ -63,9 +63,10 @@ export interface BrowserSessionData {
   readonly browser: PlaywrightBrowser;
   readonly context: BrowserContext;
   readonly page: Page;
-  readonly cleanup: Effect.Effect<void>;
+  readonly cleanup: Effect.Effect<string | undefined>;
   readonly disposal: Effect.Effect<CloseResult>;
   readonly isExternalBrowser: boolean;
+  readonly ownsBrowserServer: boolean;
   readonly consoleMessages: ConsoleEntry[];
   readonly networkRequests: NetworkEntry[];
   readonly trackedPages: Set<Page>;
@@ -370,21 +371,51 @@ export class McpSession extends ServiceMap.Service<McpSession>()("@browser/McpSe
         yield* closeConnections;
       }).pipe(
         Effect.ensuring(
-          activeSession.cleanup.pipe(
-            Effect.catchCause((cause) =>
-              Effect.logWarning("Failed to clean up Chrome process", { cause }).pipe(
-                Effect.andThen(
-                  Effect.sync(() =>
-                    collectWarning("Failed to clean up Chrome process; it may still be running."),
-                  ),
-                ),
-              ),
-            ),
-          ),
+          Effect.gen(function* () {
+            const warning = yield* activeSession.cleanup.pipe(
+              Effect.catchCause((cause) => {
+                const warning = "Failed to clean up Chrome process; it may still be running.";
+                return Effect.logWarning(warning, { cause }).pipe(Effect.as(warning));
+              }),
+            );
+            collectWarning(warning);
+          }),
         ),
       );
 
       return closeWarnings;
+    });
+
+    const saveRemoteVideo = Effect.fn("McpSession.saveRemoteVideo")(function* (
+      page: Page,
+      video: Video,
+      artifactBaseName: string,
+    ) {
+      const destination = path.join(TMP_ARTIFACT_OUTPUT_DIRECTORY, `${artifactBaseName}.webm`);
+      yield* fileSystem
+        .makeDirectory(TMP_ARTIFACT_OUTPUT_DIRECTORY, { recursive: true })
+        .pipe(
+          Effect.catchCause((cause) =>
+            Effect.logDebug("Failed to create /tmp artifact directory", { cause }),
+          ),
+        );
+
+      return yield* Effect.tryPromise(async () => {
+        await page.close();
+        await video.saveAs(destination);
+        return destination;
+      }).pipe(
+        Effect.timeoutOrElse({
+          duration: `${VIDEO_PATH_TIMEOUT_MS} millis`,
+          onTimeout: () =>
+            Effect.logWarning("Timed out saving Playwright video").pipe(Effect.as(undefined)),
+        }),
+        Effect.catchCause((cause) =>
+          Effect.logWarning("Failed to save Playwright video", { cause }).pipe(
+            Effect.as(undefined),
+          ),
+        ),
+      );
     });
 
     const disposeSession = Effect.fn("McpSession.disposeSession")(function* (
@@ -392,12 +423,16 @@ export class McpSession extends ServiceMap.Service<McpSession>()("@browser/McpSe
     ) {
       const pageVideo = activeSession.page.video();
       const artifactBaseName = `session-${Date.now()}`;
+      const remoteVideoPath =
+        activeSession.ownsBrowserServer && pageVideo
+          ? yield* saveRemoteVideo(activeSession.page, pageVideo, artifactBaseName)
+          : undefined;
       const closeWarnings = yield* disposeSessionResources(activeSession);
 
-      let videoPath: string | undefined;
-      let tmpVideoPath: string | undefined;
+      let videoPath: string | undefined = remoteVideoPath;
+      let tmpVideoPath: string | undefined = remoteVideoPath;
 
-      if (pageVideo) {
+      if (pageVideo && !activeSession.ownsBrowserServer) {
         videoPath = yield* Effect.tryPromise(() => pageVideo.path()).pipe(
           Effect.timeoutOrElse({
             duration: `${VIDEO_PATH_TIMEOUT_MS} millis`,
@@ -612,7 +647,7 @@ export class McpSession extends ServiceMap.Service<McpSession>()("@browser/McpSe
           browser: pageResult.browser,
           context: pageResult.context,
           page: pageResult.page,
-          cleanup: useSystemChrome ? chromeCleanup : pageResult.cleanup,
+          cleanup: useSystemChrome ? chromeCleanup.pipe(Effect.as(undefined)) : pageResult.cleanup,
           disposal: Effect.uninterruptibleMask((restore) =>
             Effect.gen(function* () {
               if (!disposalStarted) {
@@ -641,6 +676,7 @@ export class McpSession extends ServiceMap.Service<McpSession>()("@browser/McpSe
             }),
           ),
           isExternalBrowser: useSystemChrome || pageResult.isExternalBrowser,
+          ownsBrowserServer: pageResult.ownsBrowserServer,
           consoleMessages: [],
           networkRequests: [],
           trackedPages: new Set(),

@@ -89,8 +89,9 @@ describe("McpSession cookie pre-extraction", () => {
           isClosed: () => false,
           video: () => undefined,
         } as never,
-        cleanup: Effect.void,
+        cleanup: Effect.succeed(undefined),
         isExternalBrowser: false,
+        ownsBrowserServer: false,
       });
     };
     let preExtractCookiesCallCount = 0;
@@ -149,8 +150,9 @@ describe("McpSession cookie pre-extraction", () => {
           isClosed: () => false,
           video: () => undefined,
         } as never,
-        cleanup: Effect.void,
+        cleanup: Effect.succeed(undefined),
         isExternalBrowser: false,
+        ownsBrowserServer: false,
       });
     };
     let preExtractCookiesCallCount = 0;
@@ -265,8 +267,9 @@ const createPageHarness = (isExternalBrowser = false, videoPath?: string) => {
       browser: browser as never,
       context: context as never,
       page: page as never,
-      cleanup: Effect.void,
+      cleanup: Effect.succeed(undefined),
       isExternalBrowser,
+      ownsBrowserServer: false,
     });
 
   return {

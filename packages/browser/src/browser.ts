@@ -1,7 +1,7 @@
 import { Browsers, Cookies, layerLive, browserKeyOf, Cookie } from "@expect/cookies";
 import type { Browser as BrowserProfile } from "@expect/cookies";
 import { chromium, webkit, firefox } from "playwright";
-import type { Locator, Page } from "playwright";
+import type { BrowserServer, BrowserType, Locator, Page } from "playwright";
 import type { BrowserEngine } from "./types";
 import { Array as Arr, Effect, Exit, Layer, Option, ServiceMap } from "effect";
 
@@ -60,6 +60,66 @@ const toBrowserLaunchError = (cause: unknown) =>
   new BrowserLaunchError({
     cause: cause instanceof Error ? cause.message : String(cause),
   });
+
+const killBrowserServer = (server: BrowserServer) =>
+  Effect.tryPromise(() => server.kill()).pipe(
+    Effect.as(undefined),
+    Effect.timeoutOrElse({
+      duration: `${BROWSER_CLOSE_TIMEOUT_MS} millis`,
+      onTimeout: () => {
+        const warning = "Timed out killing owned browser process; it may still be running.";
+        return Effect.logWarning(warning).pipe(Effect.as(warning));
+      },
+    }),
+    Effect.catchCause((cause) => {
+      const warning = "Failed to kill owned browser process; it may still be running.";
+      return Effect.logWarning(warning, { cause }).pipe(Effect.as(warning));
+    }),
+  );
+
+const launchOwnedBrowser = Effect.fn("Browser.launchOwnedBrowser")(function* (
+  browserType: BrowserType,
+  launchOptions: Parameters<BrowserType["launchServer"]>[0],
+) {
+  const server = yield* Effect.tryPromise({
+    try: () => browserType.launchServer({ ...launchOptions, host: "127.0.0.1" }),
+    catch: toBrowserLaunchError,
+  });
+  const browser = yield* Effect.tryPromise({
+    try: () => browserType.connect(server.wsEndpoint(), { timeout: CDP_CONNECT_TIMEOUT_MS }),
+    catch: toBrowserLaunchError,
+  }).pipe(
+    Effect.onExit((exit) => (Exit.isSuccess(exit) ? Effect.void : killBrowserServer(server))),
+  );
+
+  return { browser, server };
+});
+
+const launchBrowser = Effect.fn("Browser.launchBrowser")(function* (
+  browserType: BrowserType,
+  launchOptions: Parameters<BrowserType["launchServer"]>[0],
+  isRecording: boolean,
+) {
+  if (isRecording) {
+    return yield* launchOwnedBrowser(browserType, launchOptions);
+  }
+
+  const browser = yield* Effect.tryPromise({
+    try: (signal) => {
+      const launching = browserType.launch(launchOptions);
+      signal.addEventListener(
+        "abort",
+        () => {
+          void launching.then((browser) => browser.close()).catch(() => undefined);
+        },
+        { once: true },
+      );
+      return launching;
+    },
+    catch: toBrowserLaunchError,
+  });
+  return { browser, server: undefined };
+});
 
 const resolveDefaultBrowserContext = Effect.fn("Browser.resolveDefaultBrowserContext")(
   function* () {
@@ -180,7 +240,12 @@ export class Browser extends ServiceMap.Service<Browser>()("@browser/Browser", {
       });
 
       const browserType = resolveBrowserType(engine);
-      const browser =
+      const launchOptions = {
+        headless: !options.headed,
+        executablePath: options.executablePath,
+        args: engine === "chromium" && !options.headed ? HEADLESS_CHROMIUM_ARGS : [],
+      };
+      const launched =
         cdpUrl._tag === "Some"
           ? yield* Effect.tryPromise({
               try: () => chromium.connectOverCDP(cdpUrl.value),
@@ -198,25 +263,11 @@ export class Browser extends ServiceMap.Service<Browser>()("@browser/Browser", {
                     cause: `Connection timed out after ${CDP_CONNECT_TIMEOUT_MS}ms`,
                   }).asEffect(),
               }),
+              Effect.map((connected) => ({ browser: connected, server: undefined })),
             )
-          : yield* Effect.tryPromise({
-              try: (signal) => {
-                const launching = browserType.launch({
-                  headless: !options.headed,
-                  executablePath: options.executablePath,
-                  args: engine === "chromium" && !options.headed ? HEADLESS_CHROMIUM_ARGS : [],
-                });
-                signal.addEventListener(
-                  "abort",
-                  () => {
-                    void launching.then((browser) => browser.close()).catch(() => undefined);
-                  },
-                  { once: true },
-                );
-                return launching;
-              },
-              catch: toBrowserLaunchError,
-            });
+          : yield* launchBrowser(browserType, launchOptions, options.videoOutputDir !== undefined);
+      const { browser, server: ownedServer } = launched;
+      const cleanup = ownedServer ? killBrowserServer(ownedServer) : Effect.succeed(undefined);
 
       const isCdpConnected = Option.isSome(cdpUrl);
       let createdPage: Page | undefined;
@@ -307,8 +358,9 @@ export class Browser extends ServiceMap.Service<Browser>()("@browser/Browser", {
           browser,
           context,
           page,
-          cleanup: Effect.void,
+          cleanup,
           isExternalBrowser: isCdpConnected,
+          ownsBrowserServer: ownedServer !== undefined,
         };
       });
 
@@ -342,6 +394,7 @@ export class Browser extends ServiceMap.Service<Browser>()("@browser/Browser", {
                   cause,
                 }),
               ),
+              Effect.ensuring(cleanup),
             );
           });
         }),
