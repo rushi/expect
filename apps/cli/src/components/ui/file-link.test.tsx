@@ -26,6 +26,7 @@ describe("FileLink", () => {
   });
 
   it("renders the absolute path and file URL when hyperlinks are unsupported", () => {
+    supportsHyperlinks.stdout = false;
     const filePath = path.resolve("Expect Shot.png");
     const fileUrl = url.pathToFileURL(filePath).href;
     const { lastFrame } = render(<FileLink path={filePath} />);
