@@ -1,7 +1,7 @@
 # Expect
 
-[![version](https://img.shields.io/npm/v/expect-cli?style=flat&colorA=000000&colorB=000000)](https://npmjs.com/package/expect-cli)
-[![downloads](https://img.shields.io/npm/dt/expect-cli.svg?style=flat&colorA=000000&colorB=000000)](https://npmjs.com/package/expect-cli)
+[![version](https://img.shields.io/npm/v/%40rushiv%2Fexpect-cli?style=flat&colorA=000000&colorB=000000)](https://npmjs.com/package/@rushiv/expect-cli)
+[![downloads](https://img.shields.io/npm/dt/%40rushiv%2Fexpect-cli.svg?style=flat&colorA=000000&colorB=000000)](https://npmjs.com/package/@rushiv/expect-cli)
 
 **Expect** is a skill for testing your agent's code in a real browser.
 
