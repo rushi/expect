@@ -911,6 +911,15 @@ export class ExecutedTestPlan extends TestPlan.extend<ExecutedTestPlan>(
   }
 
   applyMarker(marker: ExecutionEvent): ExecutedTestPlan {
+    const isStepResult =
+      marker._tag === "StepCompleted" ||
+      marker._tag === "StepFailed" ||
+      marker._tag === "StepSkipped";
+    if (isStepResult && !this.steps.some((step) => step.id === marker.stepId)) {
+      const started = new StepStarted({ stepId: marker.stepId, title: marker.stepId });
+      return this.applyMarker(started).applyMarker(marker);
+    }
+
     if (marker._tag === "StepStarted") {
       const stepExists = this.steps.some((step) => step.id === marker.stepId);
       if (stepExists) {
@@ -1089,6 +1098,10 @@ export class TestReport extends ExecutedTestPlan.extend<TestReport>("@supervisor
   }
 
   get status(): "passed" | "failed" {
+    const isRunReportedFailed = this.events.some(
+      (event) => event._tag === "RunFinished" && event.status === "failed",
+    );
+    if (isRunReportedFailed) return "failed";
     for (const { status } of this.stepStatuses.values()) {
       if (status === "failed") return "failed";
     }

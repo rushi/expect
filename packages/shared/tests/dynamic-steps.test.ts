@@ -15,6 +15,7 @@ import {
   RunStarted,
   AgentText,
   RunFinished,
+  TestReport,
 } from "../src/models";
 
 const makeEmptyPlan = (): TestPlan =>
@@ -32,6 +33,15 @@ const makeEmptyPlan = (): TestPlan =>
     isHeadless: false,
     cookieBrowserKeys: [],
     testCoverage: Option.none(),
+  });
+
+const makeReport = (executed: ExecutedTestPlan): TestReport =>
+  new TestReport({
+    ...executed,
+    summary: "",
+    screenshotPaths: [],
+    pullRequest: Option.none(),
+    testCoverageReport: Option.none(),
   });
 
 const makeEmptyExecuted = (): ExecutedTestPlan =>
@@ -432,5 +442,56 @@ describe("run completion detection", () => {
     expect(result).toBe(withFinish);
     const allFinished = result.events.filter((event) => event._tag === "RunFinished");
     expect(allFinished.length).toBe(1);
+  });
+
+  it("records a failure for a step the agent never started", () => {
+    let executed = makeEmptyExecuted();
+    executed = executed.applyMarker(
+      new StepStarted({ stepId: StepId.makeUnsafe("step-01"), title: "Open app" }),
+    );
+
+    const withText = new ExecutedTestPlan({
+      ...executed,
+      events: [
+        ...executed.events,
+        new AgentText({
+          text: "ASSERTION_FAILED|step-06|SUM drops the last row\nRUN_COMPLETED|failed|SUM is broken",
+        }),
+      ],
+    });
+    const report = makeReport(withText.finalizeTextBlock());
+
+    const failedStep = report.steps.find((step) => step.id === "step-06");
+    expect(failedStep?.status).toBe("failed");
+    expect(report.stepStatuses.get(StepId.makeUnsafe("step-06"))?.status).toBe("failed");
+    expect(report.status).toBe("failed");
+  });
+
+  it("records a pass or skip for a step the agent never started", () => {
+    let executed = makeEmptyExecuted();
+    executed = executed.applyMarker(
+      new StepCompleted({ stepId: StepId.makeUnsafe("step-02"), summary: "Saved" }),
+    );
+    executed = executed.applyMarker(
+      new StepSkipped({ stepId: StepId.makeUnsafe("step-03"), reason: "No auth" }),
+    );
+
+    expect(executed.steps.map((step) => [step.id, step.status])).toEqual([
+      ["step-02", "passed"],
+      ["step-03", "skipped"],
+    ]);
+  });
+
+  it("report status is failed when the agent reports RUN_COMPLETED|failed", () => {
+    let executed = makeEmptyExecuted();
+    executed = executed.applyMarker(
+      new StepStarted({ stepId: StepId.makeUnsafe("step-01"), title: "Open app" }),
+    );
+    const finished = new ExecutedTestPlan({
+      ...executed,
+      events: [...executed.events, new RunFinished({ status: "failed", summary: "Broken" })],
+    });
+
+    expect(makeReport(finished).status).toBe("failed");
   });
 });
