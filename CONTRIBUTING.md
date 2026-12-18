@@ -54,7 +54,7 @@ Keep PRs focused — one feature or fix per PR.
 
 ## Reporting Bugs
 
-Open an issue at [github.com/millionco/expect/issues](https://github.com/millionco/expect/issues) with steps to reproduce.
+Open an issue at [github.com/rushi/expect/issues](https://github.com/rushi/expect/issues) with steps to reproduce.
 
 ## License
 

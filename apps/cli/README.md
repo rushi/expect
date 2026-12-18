@@ -9,10 +9,18 @@
 
 ## Getting Started
 
-1. Ask your agent to `Fetch https://www.expect.dev/ and run init script`
-2. Run `/expect` inside Claude Code, Codex, [and more](https://github.com/millionco/expect#supported-agents)
-3. Expect spawns subagents simulating real logged-in users to find issues and regressions
-4. Your agent will fix any issues Expect finds, then re-run to verify
+1. Install the CLI:
+
+   ```bash
+   npm install -g @rushiv/expect-cli
+   ```
+
+2. Run `expect init` in your project root to install the Expect skill and MCP server for your detected agents. To skip the global install, run `npx @rushiv/expect-cli@latest init` instead.
+3. Run `/expect` inside Claude Code, Codex, [and more](#supported-agents)
+4. Expect spawns subagents simulating real logged-in users to find issues and regressions
+5. Your agent will fix any issues Expect finds, then re-run to verify
+
+> Install `@rushiv/expect-cli`, not `expect-cli` or the init script on expect.dev. Those install the original upstream package.
 
 ## FAQ
 
@@ -79,7 +87,7 @@ Expect works with the following coding agents. It auto-detects which agents are 
 
 Want to try it out? Check out [our demo](https://expect.dev).
 
-Find a bug? Head over to our [issue tracker](https://github.com/millionco/expect/issues) and we'll do our best to help. We love pull requests, too!
+Find a bug? Head over to our [issue tracker](https://github.com/rushi/expect/issues) and we'll do our best to help. We love pull requests, too!
 
 We expect all contributors to abide by the terms of our [Code of Conduct](https://github.com/millionco/expect/blob/main/.github/CODE_OF_CONDUCT.md).
 
