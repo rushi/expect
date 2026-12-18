@@ -212,6 +212,32 @@ export const createBrowserMcpServer = <E>(
     version: "0.0.1",
   });
 
+  let lastToolEndedAtMs: number | undefined;
+
+  const withToolTiming =
+    (toolName: string) =>
+    <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+      Effect.suspend(() => {
+        const startedAtMs = Date.now();
+        const idleBeforeCallMs =
+          lastToolEndedAtMs === undefined
+            ? undefined
+            : Math.max(0, startedAtMs - lastToolEndedAtMs);
+        return effect.pipe(
+          Effect.ensuring(
+            Effect.suspend(() => {
+              const endedAtMs = Date.now();
+              lastToolEndedAtMs = endedAtMs;
+              return Effect.logInfo("MCP tool call finished", {
+                tool: toolName,
+                durationMs: endedAtMs - startedAtMs,
+                idleBeforeCallMs,
+              });
+            }),
+          ),
+        );
+      }).pipe(Effect.withSpan(`mcp.tool.${toolName}`));
+
   const openTool = server.registerTool(
     "open",
     {
@@ -272,7 +298,7 @@ export const createBrowserMcpServer = <E>(
                 ? ` (${result.injectedCookieCount} cookies synced from local browser)`
                 : ""),
           );
-        }).pipe(Effect.withSpan(`mcp.tool.open`)),
+        }).pipe(withToolTiming("open")),
       ),
   );
 
@@ -370,7 +396,7 @@ export const createBrowserMcpServer = <E>(
 
           if (!hasReturnValue) return textResult("OK");
           return jsonResult({ result: codeResult.value, resultFile });
-        }).pipe(Effect.withSpan(`mcp.tool.playwright`)),
+        }).pipe(withToolTiming("playwright")),
       ),
   );
 
@@ -441,7 +467,7 @@ export const createBrowserMcpServer = <E>(
           );
           yield* session.saveScreenshot(buffer);
           return imageResult(buffer.toString("base64"));
-        }).pipe(Effect.withSpan(`mcp.tool.screenshot`)),
+        }).pipe(withToolTiming("screenshot")),
       ),
   );
 
@@ -481,7 +507,7 @@ export const createBrowserMcpServer = <E>(
               : "";
 
           return jsonResult({ summary: summary || undefined, messages: entries });
-        }).pipe(Effect.withSpan(`mcp.tool.console_logs`)),
+        }).pipe(withToolTiming("console_logs")),
       ),
   );
 
@@ -569,7 +595,7 @@ export const createBrowserMcpServer = <E>(
             issues: hasIssues ? issues : undefined,
             requests: entries,
           });
-        }).pipe(Effect.withSpan(`mcp.tool.network_requests`)),
+        }).pipe(withToolTiming("network_requests")),
       ),
   );
 
@@ -638,7 +664,7 @@ export const createBrowserMcpServer = <E>(
           summary.push(`\nFull trace: ${tracePath}`);
 
           return textResult(summary.join("\n"));
-        }).pipe(Effect.withSpan(`mcp.tool.performance_metrics`)),
+        }).pipe(withToolTiming("performance_metrics")),
       ),
   );
 
@@ -677,7 +703,7 @@ export const createBrowserMcpServer = <E>(
             return textResult("No accessibility violations found.");
           }
           return jsonResult(result);
-        }).pipe(Effect.withSpan(`mcp.tool.accessibility_audit`)),
+        }).pipe(withToolTiming("accessibility_audit")),
       ),
   );
 
@@ -709,7 +735,7 @@ export const createBrowserMcpServer = <E>(
             ),
           );
           return textResult(formatCloseSummary(result));
-        }).pipe(Effect.withSpan(`mcp.tool.close`)),
+        }).pipe(withToolTiming("close")),
       ),
   );
 
