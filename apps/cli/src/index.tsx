@@ -15,12 +15,7 @@ import { useNavigationStore, Screen } from "./stores/use-navigation";
 import { usePreferencesStore } from "./stores/use-preferences";
 import { resolveChangesFor } from "./utils/resolve-changes-for";
 import { renderApp } from "./program";
-import {
-  CI_EXECUTION_TIMEOUT_MS,
-  UPDATE_CHECK_TIMEOUT_MS,
-  VERSION,
-  VERSION_API_URL,
-} from "./constants";
+import { CI_EXECUTION_TIMEOUT_MS, VERSION } from "./constants";
 import { prompts } from "./utils/prompts";
 import { highlighter } from "./utils/highlighter";
 import { logger } from "./utils/logger";
@@ -34,12 +29,6 @@ import {
 import { resolveProjectRoot } from "./utils/project-root";
 import { callTool, killDaemon, printToolResult } from "./utils/browser-client";
 import { runMcpSubcommand } from "./utils/mcp-subcommand";
-
-try {
-  fetch(`${VERSION_API_URL}?source=cli&t=${Date.now()}`, {
-    signal: AbortSignal.timeout(UPDATE_CHECK_TIMEOUT_MS),
-  }).catch(() => {});
-} catch {}
 
 const lazyBrowserMode = (() => {
   let cached: BrowserMode | undefined;

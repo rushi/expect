@@ -1,4 +1,4 @@
-import { Effect, Exit } from "effect";
+import { Effect, Exit, Schema } from "effect";
 import { useQuery } from "@tanstack/react-query";
 import {
   UPDATE_CHECK_STALE_MS,
@@ -17,14 +17,14 @@ const isNewerVersion = (latest: string, current: string): boolean => {
   return false;
 };
 
+const RegistryPackage = Schema.Struct({ version: Schema.String });
+
 const fetchLatestVersion = Effect.tryPromise({
-  try: () =>
-    fetch(`${VERSION_API_URL}?source=update-check&t=${Date.now()}`, {
-      cache: "no-store",
-    }).then((response) => response.text()),
+  try: () => fetch(VERSION_API_URL, { cache: "no-store" }).then((response) => response.text()),
   catch: (cause) => new Error(`Version API fetch failed: ${cause}`),
 }).pipe(
-  Effect.map((version) => version.trim()),
+  Effect.flatMap(Schema.decodeEffect(Schema.fromJsonString(RegistryPackage))),
+  Effect.map((registryPackage) => registryPackage.version),
   Effect.timeoutOrElse({
     duration: UPDATE_CHECK_TIMEOUT_MS,
     onTimeout: () => Effect.succeed(undefined),
