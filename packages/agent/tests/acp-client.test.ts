@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { Cause, Effect, Exit, Layer, Option, Stream } from "effect";
-import * as acp from "@agentclientprotocol/sdk";
+import * as acp from "@agentclientprotocol/sdk/unstable";
 import { AcpAdapter, AcpClient, SessionId } from "../src/acp-client";
 import { AgentStreamOptions } from "../src/types";
 
@@ -8,7 +8,7 @@ const fakeAcp = vi.hoisted(() => {
   const newSessionRequests: acp.NewSessionRequest[] = [];
   const promptRequests: acp.PromptRequest[] = [];
   const closeRequests: acp.CloseSessionRequest[] = [];
-  const clients: acp.Client[] = [];
+  const agentContexts: acp.AgentContext[] = [];
   const spawnedProcessIds: number[] = [];
   const killedProcessIds: number[] = [];
   const configOptionIds: string[] = [];
@@ -19,97 +19,94 @@ const fakeAcp = vi.hoisted(() => {
     failClose: false,
     hangClose: false,
     failKill: false,
+    connectionCount: 0,
     newSessionRequests,
     promptRequests,
     closeRequests,
-    clients,
+    agentContexts,
     spawnedProcessIds,
     killedProcessIds,
     configOptionIds,
   };
 });
 
-vi.mock("@agentclientprotocol/sdk", async (importOriginal) => {
+vi.mock("@agentclientprotocol/sdk/unstable", async (importOriginal) => {
   const original = await importOriginal<typeof acp>();
+  const { methods } = original;
 
-  class FakeClientSideConnection {
-    readonly client: acp.Client;
-    readonly connectionId: number;
-    sessionCount = 0;
+  const createFakeAgent = (connectionId: number) => {
+    let sessionCount = 0;
+    return original
+      .agent({ name: "fake-agent" })
+      .onRequest(methods.agent.initialize, ({ client }) => {
+        fakeAcp.agentContexts.push(client);
+        return {
+          protocolVersion: original.PROTOCOL_VERSION,
+          agentCapabilities: {
+            sessionCapabilities: fakeAcp.closeSupported ? { close: {} } : {},
+          },
+        };
+      })
+      .onRequest(methods.agent.session.new, ({ params }) => {
+        fakeAcp.newSessionRequests.push(params);
+        sessionCount++;
+        const configOptionId = fakeAcp.configOptionIds[connectionId - 1];
+        return {
+          sessionId: `session-${sessionCount}`,
+          ...(configOptionId
+            ? {
+                configOptions: [
+                  {
+                    id: configOptionId,
+                    name: configOptionId,
+                    type: "boolean" as const,
+                    currentValue: true,
+                  },
+                ],
+              }
+            : {}),
+        };
+      })
+      .onRequest(methods.agent.session.prompt, async ({ params, client }) => {
+        fakeAcp.promptRequests.push(params);
+        if (fakeAcp.failPrompt) {
+          throw original.RequestError.internalError(undefined, "Prompt failed");
+        }
+        await client.notify(methods.client.session.update, {
+          sessionId: params.sessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "done" },
+          },
+        });
+        if (fakeAcp.hangPrompt) {
+          return new Promise<acp.PromptResponse>(() => {});
+        }
+        return { stopReason: "end_turn" as const };
+      })
+      .onRequest(methods.agent.session.close, ({ params }) => {
+        fakeAcp.closeRequests.push(params);
+        if (fakeAcp.hangClose) {
+          return new Promise<acp.CloseSessionResponse>(() => {});
+        }
+        if (fakeAcp.failClose) {
+          return Promise.reject(original.RequestError.internalError(undefined, "Close failed"));
+        }
+        return {};
+      })
+      .onRequest(methods.agent.session.setConfigOption, () => ({ configOptions: [] }));
+  };
 
-    constructor(toClient: (agent: unknown) => acp.Client) {
-      this.connectionId = fakeAcp.clients.length + 1;
-      this.client = toClient(this);
-      fakeAcp.clients.push(this.client);
-    }
-
-    initialize() {
-      return Promise.resolve({
-        protocolVersion: original.PROTOCOL_VERSION,
-        agentCapabilities: {
-          sessionCapabilities: fakeAcp.closeSupported ? { close: {} } : {},
-        },
-      });
-    }
-
-    newSession(params: acp.NewSessionRequest) {
-      fakeAcp.newSessionRequests.push(params);
-      this.sessionCount++;
-      const configOptionId = fakeAcp.configOptionIds[this.connectionId - 1];
-      return Promise.resolve({
-        sessionId: `session-${this.sessionCount}`,
-        ...(configOptionId
-          ? {
-              configOptions: [
-                {
-                  id: configOptionId,
-                  name: configOptionId,
-                  type: "boolean" as const,
-                  currentValue: true,
-                },
-              ],
-            }
-          : {}),
-      });
-    }
-
-    async prompt(params: acp.PromptRequest) {
-      fakeAcp.promptRequests.push(params);
-      if (fakeAcp.failPrompt) {
-        throw new Error("Prompt failed");
-      }
-      await this.client.sessionUpdate({
-        sessionId: params.sessionId,
-        update: {
-          sessionUpdate: "agent_message_chunk",
-          content: { type: "text", text: "done" },
-        },
-      });
-      if (fakeAcp.hangPrompt) {
-        return new Promise<acp.PromptResponse>(() => {});
-      }
-      return { stopReason: "end_turn" as const };
-    }
-
-    unstable_closeSession(params: acp.CloseSessionRequest) {
-      fakeAcp.closeRequests.push(params);
-      if (fakeAcp.hangClose) {
-        return new Promise<acp.CloseSessionResponse>(() => {});
-      }
-      if (fakeAcp.failClose) {
-        return Promise.reject(new Error("Close failed"));
-      }
-      return Promise.resolve({});
-    }
-
-    setSessionConfigOption() {
-      return Promise.resolve({ configOptions: [] });
+  class FakeClientApp extends original.ClientApp {
+    override connect() {
+      fakeAcp.connectionCount++;
+      return super.connect(createFakeAgent(fakeAcp.connectionCount));
     }
   }
 
   return {
     ...original,
-    ClientSideConnection: FakeClientSideConnection,
+    client: (options?: acp.AppOptions) => new FakeClientApp(options),
     ndJsonStream: () => ({}),
   };
 });
@@ -203,7 +200,8 @@ describe("AcpClient session lifecycle", () => {
     fakeAcp.newSessionRequests.length = 0;
     fakeAcp.promptRequests.length = 0;
     fakeAcp.closeRequests.length = 0;
-    fakeAcp.clients.length = 0;
+    fakeAcp.agentContexts.length = 0;
+    fakeAcp.connectionCount = 0;
     fakeAcp.spawnedProcessIds.length = 0;
     fakeAcp.killedProcessIds.length = 0;
     fakeAcp.configOptionIds.length = 0;
@@ -411,7 +409,7 @@ describe("AcpClient session lifecycle", () => {
         const client = yield* AcpClient;
         const first = yield* client.fetchConfigOptions("/repo");
         yield* Effect.promise(() =>
-          fakeAcp.clients[0].sessionUpdate({
+          fakeAcp.agentContexts[0].notify(acp.methods.client.session.update, {
             sessionId: "session-1",
             update: {
               sessionUpdate: "config_option_update",

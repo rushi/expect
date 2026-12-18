@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import { createRequire } from "node:module";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import * as acp from "@agentclientprotocol/sdk";
+import * as acp from "@agentclientprotocol/sdk/unstable";
 import {
   Cause,
   Config,
@@ -283,8 +283,7 @@ export class AcpAdapter extends ServiceMap.Service<
 
       return yield* Effect.try({
         try: () => {
-          const require = makeRequire();
-          const binPath = require.resolve("@agentclientprotocol/claude-agent-acp/dist/index.js");
+          const binPath = resolvePackageBin("@agentclientprotocol/claude-agent-acp");
           return AcpAdapter.of({
             provider: "claude",
             bin: process.execPath,
@@ -572,7 +571,7 @@ export class AcpClient extends ServiceMap.Service<AcpClient>()("@expect/AcpClien
     const launchedFrom = detectLaunchedFrom();
 
     interface AdapterRuntime {
-      readonly connection: acp.ClientSideConnection;
+      readonly connection: acp.ClientConnection;
       readonly childProcess: ChildProcessSpawner.ChildProcessHandle;
       readonly scope: Scope.Closeable;
       readonly streamFiberMap: FiberMap.FiberMap<SessionId>;
@@ -636,18 +635,19 @@ export class AcpClient extends ServiceMap.Service<AcpClient>()("@expect/AcpClien
         >();
         const pendingUpdatesBuffer = new Map<string, AcpSessionUpdate[]>();
         const lifecycle = { active: true };
-        const client: acp.Client = {
-          requestPermission: (params) =>
-            Promise.resolve({
-              outcome: {
-                outcome: "selected" as const,
-                optionId:
-                  params.options.find(
-                    (option) => option.kind === "allow_always" || option.kind === "allow_once",
-                  )?.optionId ?? params.options[0].optionId,
-              },
-            }),
-          sessionUpdate: async ({ sessionId, update }) => {
+        const clientApp = acp
+          .client({ name: "expect" })
+          .onRequest(acp.methods.client.session.requestPermission, ({ params }) => ({
+            outcome: {
+              outcome: "selected" as const,
+              optionId:
+                params.options.find(
+                  (option) => option.kind === "allow_always" || option.kind === "allow_once",
+                )?.optionId ?? params.options[0].optionId,
+            },
+          }))
+          .onNotification(acp.methods.client.session.update, ({ params }) => {
+            const { sessionId, update } = params;
             if (!lifecycle.active) return;
             try {
               const decoded = Schema.decodeUnknownSync(AcpSessionUpdate)(update);
@@ -662,8 +662,7 @@ export class AcpClient extends ServiceMap.Service<AcpClient>()("@expect/AcpClien
             } catch {
               // HACK: unknown session update types from newer ACP servers are silently dropped
             }
-          },
-        };
+          });
 
         const childProcess = yield* ChildProcess.make(adapter.bin, adapter.args, {
           env: adapter.env,
@@ -709,10 +708,10 @@ export class AcpClient extends ServiceMap.Service<AcpClient>()("@expect/AcpClien
           write: (chunk) => void Queue.offerUnsafe(writableQueue, chunk),
         });
         const ndJsonStream = acp.ndJsonStream(writable, readable);
-        const connection = new acp.ClientSideConnection((_agent) => client, ndJsonStream);
+        const connection = clientApp.connect(ndJsonStream);
         const initResponse = yield* Effect.tryPromise({
           try: () =>
-            connection.initialize({
+            connection.agent.request(acp.methods.agent.initialize, {
               protocolVersion: acp.PROTOCOL_VERSION,
             }),
           catch: (cause) => new AcpConnectionInitError({ cause }),
@@ -795,7 +794,7 @@ export class AcpClient extends ServiceMap.Service<AcpClient>()("@expect/AcpClien
       });
       return yield* Effect.tryPromise({
         try: () =>
-          runtime.connection.newSession({
+          runtime.connection.agent.request(acp.methods.agent.session.new, {
             cwd,
             mcpServers: includeBrowserMcp ? buildMcpServers(mcpEnv) : [],
             ...(sessionMeta ? { _meta: sessionMeta } : {}),
@@ -875,7 +874,8 @@ export class AcpClient extends ServiceMap.Service<AcpClient>()("@expect/AcpClien
     ) {
       if (sessionId && runtime.supportsSessionClose) {
         yield* Effect.tryPromise({
-          try: () => runtime.connection.unstable_closeSession({ sessionId }),
+          try: () =>
+            runtime.connection.agent.request(acp.methods.agent.session.close, { sessionId }),
           catch: (cause) => new AcpStreamError({ cause }),
         }).pipe(
           Effect.tap(() => Effect.logInfo("ACP session closed", { sessionId })),
@@ -984,7 +984,7 @@ export class AcpClient extends ServiceMap.Service<AcpClient>()("@expect/AcpClien
 
       yield* Effect.tryPromise({
         try: () =>
-          sessionRuntime.connection.prompt({
+          sessionRuntime.connection.agent.request(acp.methods.agent.session.prompt, {
             sessionId,
             prompt: [{ type: "text", text: effectivePrompt }],
           }),
@@ -1042,7 +1042,7 @@ export class AcpClient extends ServiceMap.Service<AcpClient>()("@expect/AcpClien
       yield* Effect.annotateCurrentSpan({ sessionId, configId });
       const response = yield* Effect.tryPromise({
         try: () =>
-          runtime.connection.setSessionConfigOption({
+          runtime.connection.agent.request(acp.methods.agent.session.setConfigOption, {
             sessionId,
             configId,
             ...(typeof value === "boolean" ? { type: "boolean" as const, value } : { value }),
