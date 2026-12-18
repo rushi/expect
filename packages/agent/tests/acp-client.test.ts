@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { Cause, Effect, Exit, Layer, Option, Stream } from "effect";
-import * as acp from "@agentclientprotocol/sdk/unstable";
+import * as acp from "@agentclientprotocol/sdk";
 import { AcpAdapter, AcpClient, SessionId } from "../src/acp-client";
 import { AgentStreamOptions } from "../src/types";
 
@@ -30,7 +30,7 @@ const fakeAcp = vi.hoisted(() => {
   };
 });
 
-vi.mock("@agentclientprotocol/sdk/unstable", async (importOriginal) => {
+vi.mock("@agentclientprotocol/sdk", async (importOriginal) => {
   const original = await importOriginal<typeof acp>();
   const { methods } = original;
 
