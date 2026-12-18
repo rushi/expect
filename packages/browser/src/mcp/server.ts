@@ -179,7 +179,7 @@ const buildExpectGuide = (): string =>
     "</snapshot_workflow>",
     "",
     "<stability_and_recovery>",
-    "- After navigation or major UI changes, wait for the page to settle: await page.waitForLoadState('networkidle').",
+    "- After navigation or major UI changes, wait for the element the next step needs (waitForSelector, ref('eN').waitFor(), waitForURL). Do not use waitForLoadState('networkidle'): pages with analytics, websockets, or polling never go idle.",
     "- Use event-driven waits (waitForSelector, waitForURL, waitForFunction) instead of timed delays. Take a new snapshot after each wait resolves.",
     "- When a ref stops working: take a new snapshot for fresh refs, scroll the target into view, or retry once.",
     "- Do not repeat the same failing action without new evidence (fresh snapshot, different ref, changed page state).",

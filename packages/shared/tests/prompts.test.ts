@@ -329,6 +329,12 @@ describe("buildExecutionPrompt", () => {
     expect(prompt).toContain("setViewportSize");
   });
 
+  it("steers waits away from networkidle", () => {
+    const prompt = buildExecutionSystemPrompt();
+    expect(prompt).toContain("Do not use waitForLoadState('networkidle')");
+    expect(prompt).not.toContain("after networkidle");
+  });
+
   it("includes touch interaction testing rules", () => {
     const prompt = buildExecutionSystemPrompt();
     expect(prompt).toContain("Touch interaction:");
