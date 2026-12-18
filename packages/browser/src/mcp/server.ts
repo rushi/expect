@@ -193,7 +193,7 @@ const buildExpectGuide = (): string =>
     "- Use accessibility_audit before concluding a test session to catch WCAG violations.",
     "- Use performance_metrics to check for Core Web Vitals issues.",
     "- When testing forms, use adversarial input: Unicode (umlauts, CJK, RTL), boundary values (0, -1, 999999999), long strings (200+ chars), and XSS payloads.",
-    "- For responsive testing, use page.setViewportSize() at multiple breakpoints: 375x812 (mobile), 768x1024 (tablet), 1280x800 (laptop), 1440x900 (desktop).",
+    "- For responsive testing, use page.setViewportSize() at 375x812 (mobile) and 1280x800 (laptop). Add 768x1024 (tablet) when the diff changes breakpoints or media queries.",
     "- Assertion-first: navigate, act, then validate before moving on. Check at least two independent signals per step (e.g. URL changed AND new content appeared).",
     "</best_practices>",
   ].join("\n");

@@ -318,14 +318,13 @@ describe("buildExecutionPrompt", () => {
     expect(prompt).toContain("hardcoded hex/rgb colors");
   });
 
-  it("includes responsive viewport sizes with tablet breakpoints", () => {
+  it("includes mobile and laptop viewports, tablet only for breakpoint changes", () => {
     const prompt = buildExecutionSystemPrompt();
     expect(prompt).toContain("Responsive design:");
-    expect(prompt).toContain("375\u00d7812 (iPhone SE)");
-    expect(prompt).toContain("390\u00d7844 (iPhone 14)");
-    expect(prompt).toContain("768\u00d71024 (iPad Mini)");
-    expect(prompt).toContain("810\u00d71080 (iPad Air)");
-    expect(prompt).toContain("1024\u00d7768 (iPad landscape)");
+    expect(prompt).toContain("375\u00d7812 (mobile)");
+    expect(prompt).toContain("1280\u00d7800 (laptop)");
+    expect(prompt).toContain("Add 768\u00d71024 (tablet) only when the diff changes breakpoints");
+    expect(prompt).not.toContain("iPad Air");
     expect(prompt).toContain("setViewportSize");
   });
 
@@ -344,6 +343,7 @@ describe("buildExecutionPrompt", () => {
   it("includes cross-browser Safari/WebKit check", () => {
     const prompt = buildExecutionSystemPrompt();
     expect(prompt).toContain("Cross-browser (Safari/WebKit):");
+    expect(prompt).toContain("only when the developer asks for it");
     expect(prompt).toContain("flexbox gap");
     expect(prompt).toContain("WebKit is unavailable");
   });
