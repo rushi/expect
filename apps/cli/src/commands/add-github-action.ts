@@ -99,7 +99,7 @@ ${setupSteps}
       - name: Run expect
         env:
           GH_TOKEN: \${{ secrets.GITHUB_TOKEN }}
-        run: ${dlx} expect-cli@latest --ci
+        run: ${dlx} @rushiv/expect-cli@latest --ci
 
       - name: Upload test artifacts
         if: always()

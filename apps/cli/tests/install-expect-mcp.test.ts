@@ -37,7 +37,7 @@ describe("installExpectMcpForAgents", () => {
         mcpServers: {
           expect: {
             command: "npx",
-            args: ["-y", "expect-cli@latest", "mcp"],
+            args: ["-y", "@rushiv/expect-cli@latest", "mcp"],
           },
         },
       },
@@ -59,7 +59,7 @@ describe("installExpectMcpForAgents", () => {
       mcp_servers: {
         expect: {
           command: "npx",
-          args: ["-y", "expect-cli@0.0.30", "mcp"],
+          args: ["-y", "@rushiv/expect-cli@0.0.30", "mcp"],
           startup_timeout_sec: CODEX_MCP_STARTUP_TIMEOUT_SEC,
         },
       },
@@ -95,7 +95,7 @@ describe("installExpectMcpForAgents", () => {
         },
         expect: {
           command: "npx",
-          args: ["-y", "expect-cli@latest", "mcp"],
+          args: ["-y", "@rushiv/expect-cli@latest", "mcp"],
         },
       },
     });
@@ -114,7 +114,7 @@ describe("installExpectMcpForAgents", () => {
       mcp: {
         expect: {
           type: "local",
-          command: ["npx", "-y", "expect-cli@latest", "mcp"],
+          command: ["npx", "-y", "@rushiv/expect-cli@latest", "mcp"],
           enabled: true,
         },
       },
