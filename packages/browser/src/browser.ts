@@ -18,6 +18,8 @@ import {
   REF_PREFIX,
   SNAPSHOT_TIMEOUT_MS,
   CDP_CONNECT_TIMEOUT_MS,
+  PAGE_ACTION_TIMEOUT_MS,
+  PAGE_NAVIGATION_TIMEOUT_MS,
   BROWSER_CLOSE_TIMEOUT_MS,
 } from "./constants";
 import {
@@ -304,6 +306,9 @@ export class Browser extends ServiceMap.Service<Browser>()("@browser/Browser", {
                 try: () => browser.newContext(contextOptions),
                 catch: toBrowserLaunchError,
               });
+
+        context.setDefaultTimeout(PAGE_ACTION_TIMEOUT_MS);
+        context.setDefaultNavigationTimeout(PAGE_NAVIGATION_TIMEOUT_MS);
 
         yield* Effect.tryPromise({
           try: () => context.addInitScript(RUNTIME_SCRIPT),

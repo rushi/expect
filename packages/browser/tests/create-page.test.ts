@@ -10,6 +10,8 @@ const {
   newContextMock,
   addCookiesMock,
   addInitScriptMock,
+  setDefaultTimeoutMock,
+  setDefaultNavigationTimeoutMock,
   pagesMock,
   newPageMock,
   gotoMock,
@@ -24,6 +26,8 @@ const {
   newContextMock: vi.fn(),
   addCookiesMock: vi.fn(),
   addInitScriptMock: vi.fn(),
+  setDefaultTimeoutMock: vi.fn(),
+  setDefaultNavigationTimeoutMock: vi.fn(),
   pagesMock: vi.fn(),
   newPageMock: vi.fn(),
   gotoMock: vi.fn(),
@@ -79,7 +83,12 @@ vi.mock("playwright", () => ({
 
 import { Effect, Fiber, Option } from "effect";
 import { Browser, runBrowser } from "../src/browser";
-import { BROWSER_CLOSE_TIMEOUT_MS, CDP_CONNECT_TIMEOUT_MS } from "../src/constants";
+import {
+  BROWSER_CLOSE_TIMEOUT_MS,
+  CDP_CONNECT_TIMEOUT_MS,
+  PAGE_ACTION_TIMEOUT_MS,
+  PAGE_NAVIGATION_TIMEOUT_MS,
+} from "../src/constants";
 
 const heliumProfile = {
   _tag: "ChromiumBrowser" as const,
@@ -153,6 +162,8 @@ describe("Browser.createPage cookie reuse", () => {
       newPage: newPageMock,
       addCookies: addCookiesMock,
       addInitScript: addInitScriptMock,
+      setDefaultTimeout: setDefaultTimeoutMock,
+      setDefaultNavigationTimeout: setDefaultNavigationTimeoutMock,
       pages: pagesMock,
     });
     closeMock.mockResolvedValue(undefined);
@@ -172,6 +183,8 @@ describe("Browser.createPage cookie reuse", () => {
     await runBrowser((browser) => browser.createPage("https://github.com", { cookies: true }));
 
     expect(newContextMock).toHaveBeenCalledWith({ ignoreHTTPSErrors: true, locale: "en-US" });
+    expect(setDefaultTimeoutMock).toHaveBeenCalledWith(PAGE_ACTION_TIMEOUT_MS);
+    expect(setDefaultNavigationTimeoutMock).toHaveBeenCalledWith(PAGE_NAVIGATION_TIMEOUT_MS);
     expect(cookieExtractMock).toHaveBeenCalledWith(heliumProfile);
     expect(cookieExtractMock).not.toHaveBeenCalledWith(workProfile);
     expect(addCookiesMock).toHaveBeenCalledWith(
@@ -204,6 +217,8 @@ describe("Browser.createPage cleanup", () => {
       newPage: newPageMock,
       addCookies: addCookiesMock,
       addInitScript: addInitScriptMock,
+      setDefaultTimeout: setDefaultTimeoutMock,
+      setDefaultNavigationTimeout: setDefaultNavigationTimeoutMock,
       pages: pagesMock,
     });
     launchMock.mockResolvedValue({ newContext: newContextMock, close: closeMock });
@@ -212,6 +227,8 @@ describe("Browser.createPage cleanup", () => {
         newPage: newPageMock,
         addCookies: addCookiesMock,
         addInitScript: addInitScriptMock,
+        setDefaultTimeout: setDefaultTimeoutMock,
+        setDefaultNavigationTimeout: setDefaultNavigationTimeoutMock,
         pages: pagesMock,
       },
     ]);
@@ -298,6 +315,8 @@ describe("Browser.createPage owned process cleanup", () => {
       newPage: newPageMock,
       addCookies: addCookiesMock,
       addInitScript: addInitScriptMock,
+      setDefaultTimeout: setDefaultTimeoutMock,
+      setDefaultNavigationTimeout: setDefaultNavigationTimeoutMock,
       pages: pagesMock,
     });
     closeMock.mockResolvedValue(undefined);
@@ -305,7 +324,13 @@ describe("Browser.createPage owned process cleanup", () => {
     launchServerMock.mockResolvedValue(ownedServer);
     connectMock.mockResolvedValue({ newContext: newContextMock, close: closeMock });
     contextsMock.mockReturnValue([
-      { newPage: newPageMock, addInitScript: addInitScriptMock, pages: pagesMock },
+      {
+        newPage: newPageMock,
+        addInitScript: addInitScriptMock,
+        setDefaultTimeout: setDefaultTimeoutMock,
+        setDefaultNavigationTimeout: setDefaultNavigationTimeoutMock,
+        pages: pagesMock,
+      },
     ]);
     connectOverCdpMock.mockResolvedValue({ contexts: contextsMock, close: closeMock });
     defaultBrowserMock.mockReturnValue(Effect.succeed(Option.none()));
@@ -416,6 +441,8 @@ describe("Browser.createPage browserType", () => {
       newPage: newPageMock,
       addCookies: addCookiesMock,
       addInitScript: addInitScriptMock,
+      setDefaultTimeout: setDefaultTimeoutMock,
+      setDefaultNavigationTimeout: setDefaultNavigationTimeoutMock,
       pages: pagesMock,
     });
     closeMock.mockResolvedValue(undefined);
