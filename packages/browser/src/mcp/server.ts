@@ -179,7 +179,8 @@ const buildExpectGuide = (): string =>
     "</snapshot_workflow>",
     "",
     "<stability_and_recovery>",
-    "- After navigation or major UI changes, wait for the page to settle: await page.waitForLoadState('networkidle').",
+    "- After navigation or major UI changes, wait for the element the next step needs (waitForSelector, ref('eN').waitFor(), waitForURL). Do not use waitForLoadState('networkidle'): pages with analytics, websockets, or polling never go idle.",
+    "- Playwright actions time out after 10 seconds by default; navigation (goto, reload, waitForURL) after 30 seconds. Pass an explicit { timeout } for steps known to be slow.",
     "- Use event-driven waits (waitForSelector, waitForURL, waitForFunction) instead of timed delays. Take a new snapshot after each wait resolves.",
     "- When a ref stops working: take a new snapshot for fresh refs, scroll the target into view, or retry once.",
     "- Do not repeat the same failing action without new evidence (fresh snapshot, different ref, changed page state).",
@@ -192,7 +193,7 @@ const buildExpectGuide = (): string =>
     "- Use accessibility_audit before concluding a test session to catch WCAG violations.",
     "- Use performance_metrics to check for Core Web Vitals issues.",
     "- When testing forms, use adversarial input: Unicode (umlauts, CJK, RTL), boundary values (0, -1, 999999999), long strings (200+ chars), and XSS payloads.",
-    "- For responsive testing, use page.setViewportSize() at multiple breakpoints: 375x812 (mobile), 768x1024 (tablet), 1280x800 (laptop), 1440x900 (desktop).",
+    "- For responsive testing, use page.setViewportSize() at 375x812 (mobile) and 1280x800 (laptop). Add 768x1024 (tablet) when the diff changes breakpoints or media queries.",
     "- Assertion-first: navigate, act, then validate before moving on. Check at least two independent signals per step (e.g. URL changed AND new content appeared).",
     "</best_practices>",
   ].join("\n");
@@ -210,6 +211,38 @@ export const createBrowserMcpServer = <E>(
     name: "expect",
     version: "0.0.1",
   });
+
+  let activeToolCallCount = 0;
+  let idleSinceMs: number | undefined;
+
+  const withToolTiming =
+    (toolName: string) =>
+    <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+      Effect.acquireUseRelease(
+        Effect.sync(() => {
+          const startedAtMs = Date.now();
+          const idleBeforeCallMs =
+            activeToolCallCount === 0 && idleSinceMs !== undefined
+              ? Math.max(0, startedAtMs - idleSinceMs)
+              : undefined;
+          activeToolCallCount += 1;
+          return { startedAtMs, idleBeforeCallMs };
+        }),
+        () => effect,
+        ({ startedAtMs, idleBeforeCallMs }) =>
+          Effect.suspend(() => {
+            const endedAtMs = Date.now();
+            activeToolCallCount -= 1;
+            if (activeToolCallCount === 0) {
+              idleSinceMs = endedAtMs;
+            }
+            return Effect.logInfo("MCP tool call finished", {
+              tool: toolName,
+              durationMs: endedAtMs - startedAtMs,
+              idleBeforeCallMs,
+            });
+          }),
+      ).pipe(Effect.withSpan(`mcp.tool.${toolName}`));
 
   const openTool = server.registerTool(
     "open",
@@ -271,7 +304,7 @@ export const createBrowserMcpServer = <E>(
                 ? ` (${result.injectedCookieCount} cookies synced from local browser)`
                 : ""),
           );
-        }).pipe(Effect.withSpan(`mcp.tool.open`)),
+        }).pipe(withToolTiming("open")),
       ),
   );
 
@@ -369,7 +402,7 @@ export const createBrowserMcpServer = <E>(
 
           if (!hasReturnValue) return textResult("OK");
           return jsonResult({ result: codeResult.value, resultFile });
-        }).pipe(Effect.withSpan(`mcp.tool.playwright`)),
+        }).pipe(withToolTiming("playwright")),
       ),
   );
 
@@ -440,7 +473,7 @@ export const createBrowserMcpServer = <E>(
           );
           yield* session.saveScreenshot(buffer);
           return imageResult(buffer.toString("base64"));
-        }).pipe(Effect.withSpan(`mcp.tool.screenshot`)),
+        }).pipe(withToolTiming("screenshot")),
       ),
   );
 
@@ -480,7 +513,7 @@ export const createBrowserMcpServer = <E>(
               : "";
 
           return jsonResult({ summary: summary || undefined, messages: entries });
-        }).pipe(Effect.withSpan(`mcp.tool.console_logs`)),
+        }).pipe(withToolTiming("console_logs")),
       ),
   );
 
@@ -568,7 +601,7 @@ export const createBrowserMcpServer = <E>(
             issues: hasIssues ? issues : undefined,
             requests: entries,
           });
-        }).pipe(Effect.withSpan(`mcp.tool.network_requests`)),
+        }).pipe(withToolTiming("network_requests")),
       ),
   );
 
@@ -637,7 +670,7 @@ export const createBrowserMcpServer = <E>(
           summary.push(`\nFull trace: ${tracePath}`);
 
           return textResult(summary.join("\n"));
-        }).pipe(Effect.withSpan(`mcp.tool.performance_metrics`)),
+        }).pipe(withToolTiming("performance_metrics")),
       ),
   );
 
@@ -676,7 +709,7 @@ export const createBrowserMcpServer = <E>(
             return textResult("No accessibility violations found.");
           }
           return jsonResult(result);
-        }).pipe(Effect.withSpan(`mcp.tool.accessibility_audit`)),
+        }).pipe(withToolTiming("accessibility_audit")),
       ),
   );
 
@@ -708,7 +741,7 @@ export const createBrowserMcpServer = <E>(
             ),
           );
           return textResult(formatCloseSummary(result));
-        }).pipe(Effect.withSpan(`mcp.tool.close`)),
+        }).pipe(withToolTiming("close")),
       ),
   );
 

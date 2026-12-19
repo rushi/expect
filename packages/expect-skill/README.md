@@ -127,10 +127,10 @@ Every page you test MUST have real data. If a page shows an empty state, zero re
 
 When the diff touches files that affect visual output (components, styles, layouts, routes), run these checks after functional testing. Skip when the diff only changes backend logic, build config, or tests.
 
-1. **Responsive design**: test at these viewports using `page.setViewportSize()`: 375×812 (mobile), 768×1024 (tablet), 1280×800 (laptop), 1440×900 (desktop). Verify no horizontal overflow, no overlapping elements, text readable, interactive targets accessible.
-2. **Cross-browser (WebKit)**: close the current session, `open` with `browser='webkit'`, and re-run the primary flow. Check for flexbox gap, backdrop-filter, position:sticky in overflow, date/time inputs, scrollbar styling.
+1. **Responsive design**: test at 375×812 (mobile) and 1280×800 (laptop) using `page.setViewportSize()`. Add 768×1024 (tablet) only when the diff changes breakpoints, media queries, or responsive utility classes. Verify no horizontal overflow, no overlapping elements, text readable, interactive targets accessible.
+2. **Cross-browser (WebKit)**: only when the developer asks or the diff uses CSS listed below. Close the current session, `open` with `browser='webkit'`, and re-run the primary flow. Check for flexbox gap, backdrop-filter, position:sticky in overflow, date/time inputs, scrollbar styling, `-webkit-line-clamp`.
 3. **Dark mode**: detect support (Tailwind `dark:` classes, theme toggle, `prefers-color-scheme`). If supported, switch and re-verify. Check for invisible text, disappearing borders, hardcoded white backgrounds.
-4. **Layout stability (CLS)**: after `networkidle`, measure cumulative layout shift via PerformanceObserver. CLS above 0.1 is a failure.
+4. **Layout stability (CLS)**: once the changed content is visible, measure cumulative layout shift via PerformanceObserver. CLS above 0.1 is a failure.
 
 ## Snapshot Workflow
 
@@ -157,7 +157,8 @@ Batch all actions that share the same page state into a single `playwright` call
 
 ## Stability and Recovery
 
-- After navigation or major UI changes, wait for the page to settle: `await page.waitForLoadState('networkidle')`.
+- After navigation or major UI changes, wait for the element the next step needs (`waitForSelector`, `ref('eN').waitFor()`, `waitForURL`). Do not use `waitForLoadState('networkidle')`: pages with analytics, websockets, or polling never go idle.
+- Playwright actions time out after 10 seconds by default; navigation (`goto`, `reload`, `waitForURL`) after 30 seconds. Pass an explicit `{ timeout }` for steps known to be slow.
 - Use event-driven waits (`waitForSelector`, `waitForURL`, `waitForFunction`) instead of timed delays. Take a new snapshot after each wait resolves.
 - When a ref stops working: take a new snapshot for fresh refs, scroll the target into view, or retry once.
 - Do not repeat the same failing action without new evidence (fresh snapshot, different ref, changed page state).

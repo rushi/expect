@@ -162,7 +162,7 @@ export const App = ({ agent }: { agent: AgentBackend }) => {
         <Text dimColor>The TUI is deprecated. Use </Text>
         <Text color="cyan">/expect</Text>
         <Text dimColor> from your coding agent instead. Run </Text>
-        <Text color="cyan">npx expect-cli@latest init</Text>
+        <Text color="cyan">npx @rushiv/expect-cli@latest init</Text>
         <Text dimColor> to set up.</Text>
       </Box>
       <Box flexGrow={1}>{renderScreen()}</Box>

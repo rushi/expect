@@ -12,7 +12,9 @@ import {
   type ChangesFor,
   type ChangedFile,
   type CommitSummary,
+  type AcpSessionUpdate,
   ExecutedTestPlan,
+  isMeaningfulActivity,
   PlanId,
   RunStarted,
   type SavedFlow,
@@ -75,9 +77,16 @@ interface ExecutorAccumState {
   readonly allTerminalSince: number | undefined;
 }
 
-const resolveTerminalTimestamp = (executed: ExecutedTestPlan, previous: number | undefined) => {
-  if (!executed.allStepsTerminal) return undefined;
-  return previous ?? Date.now();
+export const resolveTerminalTimestamp = (
+  executed: ExecutedTestPlan,
+  previous: number | undefined,
+  update: AcpSessionUpdate,
+) => {
+  if (!executed.allStepsTerminal) {
+    return undefined;
+  }
+  const isGraceTimerRestarted = previous === undefined || isMeaningfulActivity(update);
+  return isGraceTimerRestarted ? Date.now() : previous;
 };
 
 export class Executor extends ServiceMap.Service<Executor>()("@supervisor/Executor", {
@@ -226,7 +235,11 @@ export class Executor extends ServiceMap.Service<Executor>()("@supervisor/Execut
           }),
           (state, part) => {
             const updated = state.plan.addEvent(part);
-            const terminalTimestamp = resolveTerminalTimestamp(updated, state.allTerminalSince);
+            const terminalTimestamp = resolveTerminalTimestamp(
+              updated,
+              state.allTerminalSince,
+              part,
+            );
             const finalized =
               terminalTimestamp !== undefined &&
               !updated.hasRunFinished &&

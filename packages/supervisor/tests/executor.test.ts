@@ -9,6 +9,7 @@ import {
   ChangesFor,
   AcpSessionUpdate,
 } from "@expect/shared/models";
+import { resolveTerminalTimestamp } from "../src/executor";
 
 const makeTestPlan = (): TestPlan =>
   new TestPlan({
@@ -104,5 +105,29 @@ describe("reducer", () => {
     }
 
     expect(previous.events.length).toBeGreaterThan(0);
+  });
+});
+
+describe("resolveTerminalTimestamp", () => {
+  const terminalPlan = fixtureUpdates.reduce(
+    (executed, update) => executed.addEvent(update),
+    new ExecutedTestPlan({ ...makeTestPlan(), events: [] }),
+  );
+  const usageUpdate = decode({ sessionUpdate: "usage_update" });
+  const toolCallUpdate = fixtureUpdates[3];
+
+  it("returns undefined while a step is still open", () => {
+    const openPlan = new ExecutedTestPlan({ ...makeTestPlan(), events: [] });
+    expect(resolveTerminalTimestamp(openPlan, 1_000, toolCallUpdate)).toBeUndefined();
+  });
+
+  it("keeps the previous timestamp on protocol overhead", () => {
+    expect(terminalPlan.allStepsTerminal).toBe(true);
+    expect(resolveTerminalTimestamp(terminalPlan, 1_000, usageUpdate)).toBe(1_000);
+  });
+
+  it("restarts the grace timer on agent activity", () => {
+    const timestamp = resolveTerminalTimestamp(terminalPlan, 1_000, toolCallUpdate);
+    expect(timestamp).toBeGreaterThan(1_000);
   });
 });
