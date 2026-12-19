@@ -128,7 +128,7 @@ Every page you test MUST have real data. If a page shows an empty state, zero re
 When the diff touches files that affect visual output (components, styles, layouts, routes), run these checks after functional testing. Skip when the diff only changes backend logic, build config, or tests.
 
 1. **Responsive design**: test at 375×812 (mobile) and 1280×800 (laptop) using `page.setViewportSize()`. Add 768×1024 (tablet) only when the diff changes breakpoints, media queries, or responsive utility classes. Verify no horizontal overflow, no overlapping elements, text readable, interactive targets accessible.
-2. **Cross-browser (WebKit)**: only when the developer asks or the diff uses CSS listed below. Close the current session, `open` with `browser='webkit'`, and re-run the primary flow. Check for flexbox gap, backdrop-filter, position:sticky in overflow, date/time inputs, scrollbar styling.
+2. **Cross-browser (WebKit)**: only when the developer asks or the diff uses CSS listed below. Close the current session, `open` with `browser='webkit'`, and re-run the primary flow. Check for flexbox gap, backdrop-filter, position:sticky in overflow, date/time inputs, scrollbar styling, `-webkit-line-clamp`.
 3. **Dark mode**: detect support (Tailwind `dark:` classes, theme toggle, `prefers-color-scheme`). If supported, switch and re-verify. Check for invisible text, disappearing borders, hardcoded white backgrounds.
 4. **Layout stability (CLS)**: once the changed content is visible, measure cumulative layout shift via PerformanceObserver. CLS above 0.1 is a failure.
 
