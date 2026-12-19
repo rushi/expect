@@ -212,6 +212,13 @@ export const AcpSessionUpdate = Schema.Union([
 ]);
 export type AcpSessionUpdate = typeof AcpSessionUpdate.Type;
 
+export const isMeaningfulActivity = (update: AcpSessionUpdate): boolean =>
+  update.sessionUpdate === "agent_message_chunk" ||
+  update.sessionUpdate === "agent_thought_chunk" ||
+  update.sessionUpdate === "tool_call" ||
+  update.sessionUpdate === "tool_call_update" ||
+  update.sessionUpdate === "plan";
+
 export class AcpSessionNotification extends Schema.Class<AcpSessionNotification>(
   "AcpSessionNotification",
 )({
@@ -1014,6 +1021,12 @@ export class ExecutedTestPlan extends TestPlan.extend<ExecutedTestPlan>(
     );
   }
 
+  get stepVerdict(): "passed" | "failed" {
+    const isAnyPassed = this.steps.some((step) => step.status === "passed");
+    const isAnyFailed = this.steps.some((step) => step.status === "failed");
+    return isAnyPassed && !isAnyFailed ? "passed" : "failed";
+  }
+
   synthesizeRunFinished(): ExecutedTestPlan {
     if (this.hasRunFinished) return this;
     if (this.steps.length === 0) {
@@ -1028,11 +1041,10 @@ export class ExecutedTestPlan extends TestPlan.extend<ExecutedTestPlan>(
         ],
       });
     }
-    const hasFailures = this.steps.some((step) => step.status === "failed");
-    const status = hasFailures ? ("failed" as const) : ("passed" as const);
     const passedCount = this.steps.filter((step) => step.status === "passed").length;
     const failedCount = this.steps.filter((step) => step.status === "failed").length;
     const skippedCount = this.steps.filter((step) => step.status === "skipped").length;
+    const status = this.stepVerdict;
     const parts = [`${passedCount} passed`, `${failedCount} failed`];
     if (skippedCount > 0) parts.push(`${skippedCount} skipped`);
     const summary = `Run auto-completed: ${parts.join(", ")}`;
@@ -1105,7 +1117,7 @@ export class TestReport extends ExecutedTestPlan.extend<TestReport>("@supervisor
     for (const { status } of this.stepStatuses.values()) {
       if (status === "failed") return "failed";
     }
-    return "passed";
+    return this.stepVerdict;
   }
 
   get toPlainText(): string {

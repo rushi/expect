@@ -494,4 +494,43 @@ describe("run completion detection", () => {
 
     expect(makeReport(finished).status).toBe("failed");
   });
+
+  it("synthesizeRunFinished marks failed when every step was skipped", () => {
+    let executed = makeEmptyExecuted();
+    executed = executed.applyMarker(
+      new StepSkipped({ stepId: StepId.makeUnsafe("step-01"), reason: "No test credentials" }),
+    );
+
+    const result = executed.synthesizeRunFinished();
+    const runFinished = result.events.find(
+      (event): event is RunFinished => event._tag === "RunFinished",
+    );
+    expect(runFinished!.status).toBe("failed");
+    expect(runFinished!.summary).toBe("Run auto-completed: 0 passed, 0 failed, 1 skipped");
+  });
+
+  it("report status is failed when the agent reports passed but every step was skipped", () => {
+    let executed = makeEmptyExecuted();
+    executed = executed.applyMarker(
+      new StepSkipped({ stepId: StepId.makeUnsafe("step-01"), reason: "No test credentials" }),
+    );
+    const finished = new ExecutedTestPlan({
+      ...executed,
+      events: [...executed.events, new RunFinished({ status: "passed", summary: "Done" })],
+    });
+
+    expect(makeReport(finished).status).toBe("failed");
+  });
+
+  it("report status is passed when a step passed and others were skipped", () => {
+    let executed = makeEmptyExecuted();
+    executed = executed.applyMarker(
+      new StepCompleted({ stepId: StepId.makeUnsafe("step-01"), summary: "Saved" }),
+    );
+    executed = executed.applyMarker(
+      new StepSkipped({ stepId: StepId.makeUnsafe("step-02"), reason: "No auth" }),
+    );
+
+    expect(makeReport(executed).status).toBe("passed");
+  });
 });

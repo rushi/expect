@@ -235,7 +235,7 @@ export const buildExecutionSystemPrompt = (browserMcpServerName?: string): strin
     "",
     "<stability_and_recovery>",
     "- After navigation or major UI changes, wait for the element the next step needs (await page.waitForSelector(...), ref('eN').waitFor(), or page.waitForURL(...)). Do not use waitForLoadState('networkidle'): pages with analytics, websockets, or polling never go idle, so it hangs until timeout.",
-    "- Playwright calls time out after 10 seconds by default. For a step known to be slow (cold dev-server compile, large upload), pass an explicit { timeout } to that call.",
+    "- Playwright actions time out after 10 seconds by default; navigation (goto, reload, waitForURL) after 30 seconds. For a step known to be slow (cold dev-server compile, large upload), pass an explicit { timeout } to that call.",
     "- Confirm you reached the expected page or route before continuing.",
     "- Use event-driven waits (waitForSelector, waitForURL, waitForFunction) instead of timed delays. Take a new snapshot after each wait resolves.",
     "- When blocked: take a new snapshot for fresh refs, scroll the target into view or retry once.",

@@ -29,6 +29,7 @@ import {
   AcpConfigOptionUpdate,
   AcpSessionUpdate,
   AgentProvider,
+  isMeaningfulActivity,
 } from "@expect/shared/models";
 import { hasStringMessage } from "@expect/shared/utils";
 import { detectLaunchedFrom } from "@expect/shared/launched-from";
@@ -1017,13 +1018,6 @@ export class AcpClient extends ServiceMap.Service<AcpClient>()("@expect/AcpClien
         }
       });
       yield* inactivityWatchdog.pipe(Effect.forkScoped);
-
-      const isMeaningfulActivity = (update: AcpSessionUpdate): boolean =>
-        update.sessionUpdate === "agent_message_chunk" ||
-        update.sessionUpdate === "agent_thought_chunk" ||
-        update.sessionUpdate === "tool_call" ||
-        update.sessionUpdate === "tool_call_update" ||
-        update.sessionUpdate === "plan";
 
       return Stream.fromQueue(updatesQueue).pipe(
         Stream.tap((update) =>

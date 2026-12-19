@@ -180,7 +180,7 @@ const buildExpectGuide = (): string =>
     "",
     "<stability_and_recovery>",
     "- After navigation or major UI changes, wait for the element the next step needs (waitForSelector, ref('eN').waitFor(), waitForURL). Do not use waitForLoadState('networkidle'): pages with analytics, websockets, or polling never go idle.",
-    "- Playwright calls time out after 10 seconds by default. Pass an explicit { timeout } for steps known to be slow.",
+    "- Playwright actions time out after 10 seconds by default; navigation (goto, reload, waitForURL) after 30 seconds. Pass an explicit { timeout } for steps known to be slow.",
     "- Use event-driven waits (waitForSelector, waitForURL, waitForFunction) instead of timed delays. Take a new snapshot after each wait resolves.",
     "- When a ref stops working: take a new snapshot for fresh refs, scroll the target into view, or retry once.",
     "- Do not repeat the same failing action without new evidence (fresh snapshot, different ref, changed page state).",
@@ -212,7 +212,8 @@ export const createBrowserMcpServer = <E>(
     version: "0.0.1",
   });
 
-  let lastToolEndedAtMs: number | undefined;
+  let activeToolCallCount = 0;
+  let idleSinceMs: number | undefined;
 
   const withToolTiming =
     (toolName: string) =>
@@ -220,14 +221,18 @@ export const createBrowserMcpServer = <E>(
       Effect.suspend(() => {
         const startedAtMs = Date.now();
         const idleBeforeCallMs =
-          lastToolEndedAtMs === undefined
-            ? undefined
-            : Math.max(0, startedAtMs - lastToolEndedAtMs);
+          activeToolCallCount === 0 && idleSinceMs !== undefined
+            ? Math.max(0, startedAtMs - idleSinceMs)
+            : undefined;
+        activeToolCallCount += 1;
         return effect.pipe(
           Effect.ensuring(
             Effect.suspend(() => {
               const endedAtMs = Date.now();
-              lastToolEndedAtMs = endedAtMs;
+              activeToolCallCount -= 1;
+              if (activeToolCallCount === 0) {
+                idleSinceMs = endedAtMs;
+              }
               return Effect.logInfo("MCP tool call finished", {
                 tool: toolName,
                 durationMs: endedAtMs - startedAtMs,
