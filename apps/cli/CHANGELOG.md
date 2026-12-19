@@ -1,5 +1,23 @@
 # expect-cli
 
+## 0.1.9
+
+### Changed
+
+- Cut idle time between browser test steps: wait for the element the next step needs instead of `networkidle`, default Playwright timeouts of 10s per action and 30s per navigation, overlay cursor pre-pass capped at 250ms (was 1s), and a default plan of 375x812 and 1280x800 with tablet and WebKit only when needed, in [#10](https://github.com/rushi/expect/pull/10).
+- Upgrade `claude-agent-acp` and the ACP SDK to 2.x, bump the MCP SDK peer to `^1.32.3` and `zod` to `^4.6.7`, and require Node `>=22`, in [#9](https://github.com/rushi/expect/pull/9).
+- Point installs, the update check, and docs at `@rushiv/expect-cli`, and drop the startup ping, in [#10](https://github.com/rushi/expect/pull/10).
+
+### Fixed
+
+- Keep results for steps the agent never announced with `STEP_START`, and report `failed` when the agent's `RUN_COMPLETED` says `failed` (including runs with no executed steps), in [#10](https://github.com/rushi/expect/pull/10).
+
+### Added
+
+- Log `durationMs` and `idleBeforeCallMs` for each MCP tool call to `.expect/logs.md`, in [#10](https://github.com/rushi/expect/pull/10).
+
+**Full Changelog**: https://github.com/rushi/expect/compare/@rushiv/expect-cli@0.1.8...@rushiv/expect-cli@0.1.9
+
 ## 0.1.8
 
 ### Fixed
