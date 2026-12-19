@@ -218,30 +218,31 @@ export const createBrowserMcpServer = <E>(
   const withToolTiming =
     (toolName: string) =>
     <A, E, R>(effect: Effect.Effect<A, E, R>) =>
-      Effect.suspend(() => {
-        const startedAtMs = Date.now();
-        const idleBeforeCallMs =
-          activeToolCallCount === 0 && idleSinceMs !== undefined
-            ? Math.max(0, startedAtMs - idleSinceMs)
-            : undefined;
-        activeToolCallCount += 1;
-        return effect.pipe(
-          Effect.ensuring(
-            Effect.suspend(() => {
-              const endedAtMs = Date.now();
-              activeToolCallCount -= 1;
-              if (activeToolCallCount === 0) {
-                idleSinceMs = endedAtMs;
-              }
-              return Effect.logInfo("MCP tool call finished", {
-                tool: toolName,
-                durationMs: endedAtMs - startedAtMs,
-                idleBeforeCallMs,
-              });
-            }),
-          ),
-        );
-      }).pipe(Effect.withSpan(`mcp.tool.${toolName}`));
+      Effect.acquireUseRelease(
+        Effect.sync(() => {
+          const startedAtMs = Date.now();
+          const idleBeforeCallMs =
+            activeToolCallCount === 0 && idleSinceMs !== undefined
+              ? Math.max(0, startedAtMs - idleSinceMs)
+              : undefined;
+          activeToolCallCount += 1;
+          return { startedAtMs, idleBeforeCallMs };
+        }),
+        () => effect,
+        ({ startedAtMs, idleBeforeCallMs }) =>
+          Effect.suspend(() => {
+            const endedAtMs = Date.now();
+            activeToolCallCount -= 1;
+            if (activeToolCallCount === 0) {
+              idleSinceMs = endedAtMs;
+            }
+            return Effect.logInfo("MCP tool call finished", {
+              tool: toolName,
+              durationMs: endedAtMs - startedAtMs,
+              idleBeforeCallMs,
+            });
+          }),
+      ).pipe(Effect.withSpan(`mcp.tool.${toolName}`));
 
   const openTool = server.registerTool(
     "open",
